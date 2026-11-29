@@ -29,6 +29,9 @@ FILL_UNAVAILABLE_CODES = frozenset({
     "fill_target_not_in_post_list",
     "fill_target_redirected",
 })
+# #251：微博 statuses/show 返回 ok=0（已删除或仅客户端可见），操作人 2026-11-29 决定算不可得、不再重试。
+# 与 platforms/weibo/detail_page.py 的 DETAIL_SHOW_UNAVAILABLE 保持一致。
+WEIBO_UNAVAILABLE_CODES = frozenset({"detail_show_unavailable"})
 FILL_MISSING_FIELDS = ("author_profile_url", "author_verified", "content_detail_status")
 _FILL_OBSERVATION_KINDS = frozenset({"observed", "unavailable", "candidate_failed"})
 
@@ -908,7 +911,7 @@ def post_repair_pagination_evidence(
         }
         if outcome.get("evidence"):
             failure["evidence"] = outcome["evidence"]
-        if not materialization_failure and error_code in ADMIT_UNAVAILABLE_CODES | FILL_UNAVAILABLE_CODES:
+        if not materialization_failure and error_code in ADMIT_UNAVAILABLE_CODES | FILL_UNAVAILABLE_CODES | WEIBO_UNAVAILABLE_CODES:
             unavailable_ids.append(post_id)
             continue
         failures.append(failure)

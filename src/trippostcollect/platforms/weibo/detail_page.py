@@ -12,7 +12,7 @@ import random
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -54,17 +54,21 @@ DETAIL_CARD_MISSING = "detail_card_missing"
 DETAIL_TAB_NOT_OPENED = "detail_tab_not_opened"
 DETAIL_SHOW_MISSING = "detail_show_missing"
 DETAIL_UNAVAILABLE = "detail_unavailable"
+# #251：本次打开对应的 statuses/show 返回顶层 ok=0（帖子已删除或仅客户端可见）。
+# 操作人 2026-11-29 决定算不可得，不再重试。
+DETAIL_SHOW_UNAVAILABLE = "detail_show_unavailable"
 BROWSER_TARGET_CLOSED = "browser_target_closed"
 LOGIN_REQUIRED = "login_required"
 RATE_LIMITED = "rate_limited"
 BLOCKED_OR_FORBIDDEN = "blocked_or_forbidden"
 CAPTCHA_DETECTED = "captcha_detected"
 
-# 这三种失败多带一份证据；判定、重试和阻断仍走原来的码。
+# 这几种失败多带一份证据；判定、重试和阻断仍走原来的码。
 _EVIDENCE_CODES = frozenset({
     DETAIL_TAB_NOT_OPENED,
     DETAIL_SHOW_MISSING,
     DETAIL_UNAVAILABLE,
+    DETAIL_SHOW_UNAVAILABLE,
 })
 _DETAIL_HOSTS = frozenset({"weibo.com", "www.weibo.com"})
 _ERROR_FIRST_SEGMENTS = frozenset({"sorry", "404", "error", "pagenotfound"})
@@ -214,6 +218,20 @@ def public_detail_evidence(evidence: Any) -> dict[str, Any] | None:
     }
 
 
+def _show_unavailable(item: CapturedResponse) -> bool:
+    """200 且顶层 ``ok`` 恰为整数 0。``ok=-100`` 等其他值不算。"""
+
+    ok = _top_ok(item.json)
+    return item.status == 200 and not item.body_error and isinstance(ok, int) and not isinstance(ok, bool) and ok == 0
+
+
+def _show_request_id(item: CapturedResponse) -> str:
+    """show 请求地址查询参数 ``id`` 的唯一值；缺失或多值时为空。"""
+
+    values = parse_qs(urlsplit(str(item.request_url or "")).query).get("id") or []
+    return str(values[0]).strip() if len(values) == 1 else ""
+
+
 def _top_ok(payload: Any) -> int | bool | None:
     """JSON 顶层 ``ok``。只保留 int、bool；其他类型记为空。"""
 
@@ -282,6 +300,7 @@ class WeiboDetailPages:
         self._nav_status: int | None = None
         self._after_seq: int | None = None
         self._waited_show: float | None = None
+        self._mblogid = ""
 
     async def open_from_search(self, candidate: Any) -> WeiboOpened:
         mid = str(getattr(candidate, "mid", "") or "")
@@ -411,13 +430,16 @@ class WeiboDetailPages:
     ) -> WeiboOpened:
         await self._wait_loaded(detail_page)
         await self._raise_if_blocking(detail_page)
-        show = await self._wait_show(mid, after_seq)
+        show = await self._wait_show(mid, after_seq, mblogid=mblogid)
         if isinstance(show, CapturedResponse) and show.status in SHOW_STATUS_CODES:
             self._record(show, stage="note_detail", subject_id=mid, trigger=trigger_id)
             raise self._runtime(mid, SHOW_STATUS_CODES[show.status])
         if not isinstance(show, CapturedResponse):
             await self._dwell(detail_page, mid)
             raise self._candidate(mid, DETAIL_SHOW_MISSING)
+        if _show_unavailable(show):
+            await self._dwell(detail_page, mid)
+            raise self._candidate(mid, DETAIL_SHOW_UNAVAILABLE, retryable=False)
         user_id = show_user_id(show.json)
         show_visit = self._record(show, stage="note_detail", subject_id=mid, trigger=trigger_id)
         side = await self._wait_side_user(user_id, after_seq)
@@ -469,6 +491,7 @@ class WeiboDetailPages:
             raise self._candidate(mid, DETAIL_CARD_MISSING)
         after_seq = self.channel.ledger.last_seq
         self._after_seq = after_seq
+        self._mblogid = str(getattr(candidate, "mblogid", "") or "")
         trigger_id = self.channel.action(
             "click_card",
             page_role="primary",
@@ -511,13 +534,15 @@ class WeiboDetailPages:
                 return item
         return None
 
-    async def _wait_show(self, mid: str, after_seq: int) -> CapturedResponse | None:
+    async def _wait_show(
+        self, mid: str, after_seq: int, *, mblogid: str = "",
+    ) -> CapturedResponse | None:
         started = time.monotonic()
         try:
             captured = await self.channel.wait_for(
                 WEIBO_SHOW_RULE.name,
                 after_seq=after_seq,
-                predicate=lambda item: self._show_wanted(item, mid),
+                predicate=lambda item: self._show_wanted(item, mid, mblogid=mblogid),
                 timeout=DETAIL_RESPONSE_TIMEOUT_SECONDS,
             )
         finally:
@@ -535,14 +560,17 @@ class WeiboDetailPages:
         )
         return captured if isinstance(captured, CapturedResponse) else None
 
-    def _show_wanted(self, item: Any, mid: str) -> bool:
+    def _show_wanted(self, item: Any, mid: str, *, mblogid: str = "") -> bool:
         if not isinstance(item, CapturedResponse) or item.page_role != "detail":
             return False
         if item.status in SHOW_STATUS_CODES:
             return True
         if item.status != 200 or item.body_error:
             return False
-        return show_matches(item.json, mid)
+        if show_matches(item.json, mid):
+            return True
+        # #251：ok=0 的回复不带 idstr/mid，只能按请求地址里的 id 认领，不认领就照旧等。
+        return _show_unavailable(item) and _show_request_id(item) in {mid, mblogid} - {""}
 
     def _side_wanted(self, item: Any, user_id: str) -> bool:
         if not isinstance(item, CapturedResponse) or item.page_role != "detail":
@@ -645,6 +673,7 @@ class WeiboDetailPages:
         self._after_seq = None
         self._waited_show = None
         self._opened = None
+        self._mblogid = ""
 
     def _attempt_evidence(self, mid: str) -> dict[str, Any]:
         """只读本轮已经截获的 show。不发请求，也不再等待。"""
@@ -659,7 +688,7 @@ class WeiboDetailPages:
                 if isinstance(item, CaptureFailure):
                     failures += 1
                     continue
-                if not isinstance(item, CapturedResponse) or self._show_wanted(item, mid):
+                if not isinstance(item, CapturedResponse) or self._show_wanted(item, mid, mblogid=self._mblogid):
                     continue
                 if len(unmatched) >= _UNMATCHED_LIMIT:
                     continue

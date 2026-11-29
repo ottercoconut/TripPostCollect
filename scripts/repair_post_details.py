@@ -53,6 +53,7 @@ from trippostcollect.application.repair import (
     ADMIT_UNAVAILABLE_CODES,
     FILL_MISSING_FIELDS,
     MISSING_WEIBO_AUTHOR_PLATFORM_ID,
+    WEIBO_UNAVAILABLE_CODES,
     douyin_fill_gate_record,
     without_weibo_side_user_fields,
 )
@@ -977,6 +978,12 @@ def select_admit_seen_targets(
     return targets, rejected, pending_count
 
 
+def tracks_unavailable(args: argparse.Namespace) -> bool:
+    """知乎准入（#209）和微博（#251）把不可得目标单列，不计候选失败。"""
+
+    return bool(getattr(args, "admit_seen", False)) or getattr(args, "platform", "") == "weibo"
+
+
 def collect_unavailable_ids(summaries: list[dict[str, Any]]) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
@@ -1296,12 +1303,13 @@ def build_target_results(
     not_attempted_ids: set[str] | None = None,
     batch_runtime_failed_ids: set[str] | None = None,
     batch_runtime_reasons: dict[str, str] | None = None,
+    unavailable_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """刷新摘要逐行结果。
 
     dry-run 的选中行记为 planned。已派发但整批运行级失败的行记为
     ``batch_runtime_failed``，尚未派发的行记为 ``not_attempted``。只有真正逐条
-    失败的行才是 ``candidate_failed``。
+    失败的行才是 ``candidate_failed``；平台确认不可得的行是 ``unavailable``（#251）。
     """
 
     skipped = not_attempted_ids or set()
@@ -1366,6 +1374,17 @@ def build_target_results(
                     "web_post_id": item.get("web_post_id"),
                     "outcome": "batch_runtime_failed",
                     "reason": runtime_reasons.get(post_id) or "runtime_failed",
+                    "detail": "",
+                }
+            )
+            continue
+        if post_id in (unavailable_ids or set()):
+            results.append(
+                {
+                    "platform_post_id": post_id,
+                    "web_post_id": item.get("web_post_id"),
+                    "outcome": "unavailable",
+                    "reason": "",
                     "detail": "",
                 }
             )
@@ -2224,13 +2243,14 @@ def main() -> int:
             if int(plan["batch"]) not in started_batches:
                 not_attempted_ids.update(str(post_id) for post_id in plan.get("target_ids") or [])
 
-        if args.admit_seen:
+        if tracks_unavailable(args):
             unavailable_seen = set(collect_unavailable_ids(child_summaries))
             candidate_failures[:] = [
                 item
                 for item in candidate_failures
                 if str(item.get("platform_post_id") or "") not in unavailable_seen
-                and str(item.get("error_code") or "") not in ADMIT_UNAVAILABLE_CODES
+                and str(item.get("error_code") or "")
+                not in ADMIT_UNAVAILABLE_CODES | WEIBO_UNAVAILABLE_CODES
             ]
 
         if interrupt_signum is None and latch.signal_received is not None:
@@ -2421,12 +2441,12 @@ def main() -> int:
                     recovered_ids = sorted(
                         post_id for post_id, value in statuses.items() if value["recovered"]
                     )
-                    unavailable_ids = collect_unavailable_ids(child_summaries) if args.admit_seen else []
+                    unavailable_ids = collect_unavailable_ids(child_summaries) if tracks_unavailable(args) else []
                     remaining_target_ids, _listed_unavailable = partition_unrecovered_ids(
                         target_ids,
                         recovered_ids,
                         unavailable_ids,
-                        admit=args.admit_seen,
+                        admit=tracks_unavailable(args),
                     )
                     persistence_evidence = {
                         "checks": persistence_checks,
@@ -2450,7 +2470,7 @@ def main() -> int:
                             successful_child_summaries=successful,
                             persistence_checks=persistence_checks,
                         ),
-                        admit=args.admit_seen,
+                        admit=tracks_unavailable(args),
                         target_ids=target_ids,
                         unavailable_ids=unavailable_ids,
                         candidate_failures=candidate_failures,
@@ -2543,7 +2563,7 @@ def main() -> int:
             recovered_ids = sorted(
                 post_id for post_id, value in final_statuses.items() if value["recovered"]
             )
-            final_unavailable = collect_unavailable_ids(child_summaries) if args.admit_seen else []
+            final_unavailable = collect_unavailable_ids(child_summaries) if tracks_unavailable(args) else []
             unrecovered_ids = sorted(
                 {item["platform_post_id"] for item in targets} - set(recovered_ids)
             )
@@ -2551,7 +2571,7 @@ def main() -> int:
                 [item["platform_post_id"] for item in targets],
                 recovered_ids,
                 final_unavailable,
-                admit=args.admit_seen,
+                admit=tracks_unavailable(args),
             )
             if latch.signal_received is not None and interrupt_signum is None:
                 interrupt_signum = int(latch.signal_received)
@@ -2634,7 +2654,7 @@ def main() -> int:
                     for item in fill_results
                     if item["outcome"] not in {"filled", "unresolved", "unavailable", "rejected"}
                 )
-            elif args.admit_seen:
+            elif tracks_unavailable(args):
                 unavailable_path = write_json(run_dir / "unavailable_ids.json", listed_unavailable)
                 summary["unavailable_count"] = len(listed_unavailable)
                 summary["unavailable_ids_sample"] = listed_unavailable[:20]
@@ -2662,6 +2682,7 @@ def main() -> int:
                     not_attempted_ids=not_attempted_ids,
                     batch_runtime_failed_ids=batch_runtime_failed_ids,
                     batch_runtime_reasons=batch_runtime_reasons,
+                    unavailable_ids=set(listed_unavailable),
                 )
             if interrupt_record is not None:
                 summary["interrupt"] = interrupt_record
