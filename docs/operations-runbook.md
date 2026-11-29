@@ -187,6 +187,33 @@ shasum -a 256 data/backups/trippostcollect-before-<run_id>.sqlite
 图片 staging/manifest、行为策略、长期媒体晋升和 SQLite 事务门禁。修复时逐条保留原记录的关键词，
 不会把本轮行为搜索词冒充原始发现词。
 
+### 不可得记录（#258）
+
+平台已确认不可得的目标写入 SQLite 表 `content_unavailable_targets`（迁移 26，按平台 + 平台内容 ID 唯一），
+修复与回填的四种选目标方式（默认、`--refresh-all`、`--admit-seen`、`--fill-missing`）都自动排除，下次不再访问：
+
+- 登记的码：微博 `detail_show_unavailable`、`detail_not_found`；知乎准入落点码与 `detail_not_found`、`detail_redirect_home`；
+  抖音补缺的 `fill_target_not_in_post_list`、`fill_target_redirected`。
+- 写入时机：批次循环结束后在一个事务内写入已正常结束批次的确认（之后中断或校验失败也保留）；被中断的批次、
+  整批运行级失败的批次不写。证据只存短码与计数，不存 URL、正文或 Cookie。
+- 摘要：`excluded_unavailable_count`、`selected_unavailable_rejected_count`、`remaining_excluded_unavailable_count`，
+  写入结果在 `unavailable_record`。显式 `--post-id` 命中时记入 rejected，`reason=content_unavailable`；全部被豁免或
+  不可得时按空操作完成（`no_actionable_repair_targets_all_excluded`）。
+- 手工登记（历史回填用，只写表、不访问平台，正式库先备份）：
+
+```bash
+source .venv/bin/activate
+python scripts/repair_post_details.py \
+  --platform weibo \
+  --record-unavailable-ids-file <JSON 字符串数组> \
+  --unavailable-code detail_show_unavailable \
+  --authorized-by <操作人> \
+  --dry-run
+```
+
+正式写入把 `--dry-run` 换成 `--confirm-default-db-repair`。码必须属于该平台登记集合；ID 不在 `web_posts` 时也允许
+（知乎准入的 ID 本来没有行）。
+
 知乎详情只在本轮页面缺少创建时间时，从同一旧行回填 `published_at`（载荷里的 `created_time` 同样只用于补这个时间）。粉丝、粉丝来源、`followers_observed`、关注、作品数、认证以及其他作者字段必须来自本次作者页，不得从旧行带回。微博（#211）的粉丝、关注、作品数与简介同样必须来自本次详情页 `sideUser`，不得从旧行带回。抖音的修复入口已随 #222 删除，页面取数版跟踪于 #223。正文、图片和 `answer_detail`/`article_detail`/`desktop_detail` 来源仍必须来自本次详情访问。若补齐后仍无
 有效详情，child 将本批标记为 `repair_no_valid_detail` 且不得把搜索载荷直接当作详情成功；无人值守总控
 按下文规则记录该批失败并继续后续批次，只有运行级阻断才停止平台总控。

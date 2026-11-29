@@ -258,8 +258,8 @@ def test_pagination_evidence_carries_codes_without_urls() -> None:
 
 def test_code_registry_matches_platform_sets() -> None:
     assert CONTENT_UNAVAILABLE_CODES_BY_PLATFORM["douyin"] == FILL_UNAVAILABLE_CODES
-    assert CONTENT_UNAVAILABLE_CODES_BY_PLATFORM["weibo"] == {WEIBO_CODE}
-    assert "admit_not_found" in CONTENT_UNAVAILABLE_CODES_BY_PLATFORM["zhihu"]
+    assert CONTENT_UNAVAILABLE_CODES_BY_PLATFORM["weibo"] == {WEIBO_CODE, "detail_not_found"}
+    assert {"admit_not_found", "detail_not_found", "detail_redirect_home"} <= CONTENT_UNAVAILABLE_CODES_BY_PLATFORM["zhihu"]
 
 
 # ---------------------------------------------------------------- 四种模式排除

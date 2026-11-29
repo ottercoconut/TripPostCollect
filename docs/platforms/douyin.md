@@ -321,7 +321,7 @@ checkpoint 仍写入本轮最后的 page、offset、search ID 与停止原因供
   然后每个目标在主标签 `navigate` `https://www.douyin.com/note/{id}`，等待页面自身的 `aweme/post`（上限
   `MODAL_WAIT_SECONDS`），只认 `aweme_id` 等于目标的对象，任意下标都可。等不到记 `fill_target_not_in_post_list`，
   最终地址离开 `/note/{id}` 记 `fill_target_redirected`（日志只记落点形状）；两者都是不可得，不翻页、不滚动、不重试、
-  不改开其他地址，写入 `unavailable_ids.json`，不计失败。缺作者字段时才点作者：只点 href 中 sec_uid 等于作品对象
+  不改开其他地址，写入 `unavailable_ids.json` 与数据库表 `content_unavailable_targets`（#258，以后自动排除），不计失败。缺作者字段时才点作者：只点 href 中 sec_uid 等于作品对象
   `author.sec_uid` 的可见链接，找不到记候选失败 `author_link_missing`，不构造 URL；`profile/other` 按 `user.sec_uid`
   挑选。补写规则：
   - 每个目标一个事务，写前重读，只填仍为空的列；已有值不覆盖（记 `already_filled_fields`）。
