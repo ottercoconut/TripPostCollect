@@ -1381,6 +1381,8 @@ def _run_main(args: argparse.Namespace | None = None) -> int:
                 imported_completion_verified=bool(
                     discovery_commit_request["imported_completion_verified"]
                 ),
+                # #257：以运行级失败结束的轮次整轮不给可重试 ID 计次。
+                count_retryable_failures=not terminal_fields["failure_type"],
                 commit=False,
             )
         if challenge:

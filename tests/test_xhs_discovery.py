@@ -493,7 +493,10 @@ def _seen(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in conn.execute("SELECT platform_post_id FROM xhs_discovery_seen_candidates")}
 
 
-def _commit_event(conn, tmp_path: Path, run_id: str, event: dict, *, account_id: str = "xhs-a01") -> dict:
+def _commit_event(
+    conn, tmp_path: Path, run_id: str, event: dict, *, account_id: str = "xhs-a01", count: bool = True,
+) -> dict:
+    """默认是没有运行级失败、完整来源耗尽的终态提交。"""
     plan = resolve_discovery_plan(conn, target=target(), account_id=account_id)
     child_path = tmp_path / f"{run_id}-summary.json"
     child_path.write_text("{}", encoding="utf-8")
@@ -506,13 +509,14 @@ def _commit_event(conn, tmp_path: Path, run_id: str, event: dict, *, account_id:
         child_summary_path=child_path,
         child_summary={
             "pagination_evidence": {"stop_event": {
-                "source_has_more": True, "batch_complete": False, "discovery_phase": "full_scan",
-                "stop_reason": "runtime_failed", **event,
+                "source_has_more": False, "batch_complete": True, "discovery_phase": "full_scan",
+                "stop_reason": "source_exhausted", **event,
             }},
             "formal_validation": {"candidate_count": 1},
             "import_result": {"skipped": True, "reason": "source_not_exhausted"},
             "import_completion_met": False,
         },
+        count_retryable_failures=count,
     )
     conn.commit()
     return result
@@ -567,7 +571,7 @@ def test_retryable_id_is_retried_twice_across_runs_then_persisted_as_processed(t
 
 
 def test_repeated_commits_of_one_run_count_once_and_success_clears_the_counter(tmp_path: Path) -> None:
-    """同一 run 的批次提交与终态提交带同一份累计 ID，只计一次；之后入库或决定的 ID 删除计数行。"""
+    """同一 run 的终态提交重复执行（如确认失败后重试）只计一次；之后入库或决定的 ID 删除计数行。"""
     conn = prepare_connection(tmp_path / "retry-once.sqlite")
     event = {"candidate_identities": [], "retryable_candidate_identities": ["a", "b"]}
 
@@ -624,3 +628,31 @@ def test_sqlite_import_failure_does_not_count_retryable_failures(tmp_path: Path)
 
     assert result == {"skipped": True, "reason": "sqlite_import_failed"}
     assert _retry_rows(conn) == {}
+
+
+@pytest.mark.parametrize(
+    ("stop_event", "count"),
+    [
+        ({"stop_reason": "runtime_failed", "source_has_more": True, "batch_complete": False}, True),
+        ({"stop_reason": "continue", "source_has_more": True, "batch_complete": True}, True),
+        ({}, False),
+    ],
+    ids=["runtime_failed_stop", "batch_boundary", "runner_classified_runtime_failure"],
+)
+def test_runs_ending_in_runtime_failure_count_nothing_but_still_write_seen(
+    tmp_path: Path, stop_event: dict, count: bool,
+) -> None:
+    """#257（协调者 2026-11-29）：以运行级失败结束的轮次整轮不计（会话恶化时的可重试失败可能是假象）；
+    批次提交在结局确定前，也不计；seen 照常写入，已有计数行照常因写入 seen 删除。"""
+    conn = prepare_connection(tmp_path / "retry-runtime-failed.sqlite")
+    _commit_event(conn, tmp_path, "run-1", {"candidate_identities": [], "retryable_candidate_identities": ["a", "b"]})
+
+    result = _commit_event(
+        conn, tmp_path, "run-2",
+        {"candidate_identities": ["decided", "b"], "retryable_candidate_identities": ["a", "new"], **stop_event},
+        count=count,
+    )
+
+    assert result["retryable_failures_counted"] is False and result["retryable_failure_count"] == 0
+    assert _retry_rows(conn) == {"a": (1, "run-1", "run-1")}
+    assert _seen(conn) == {"decided", "b"}

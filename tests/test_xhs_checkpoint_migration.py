@@ -118,21 +118,21 @@ def test_old_fingerprint_memory_is_kept_but_not_reused_by_the_full_scan_target(t
     assert fingerprints == {OLD_FINGERPRINT}
 
 
-def test_migration_26_adds_the_retry_counter_table_and_keeps_existing_memory(tmp_path):
-    """#257 迁移 26：已有库（无计数表、未登记 26）补建计数表并登记；checkpoint 与 seen 原样保留；可重复执行。"""
+def test_migration_27_adds_the_retry_counter_table_and_keeps_existing_memory(tmp_path):
+    """#257 迁移 27：已有库（无计数表、未登记 27）补建计数表并登记；checkpoint 与 seen 原样保留；可重复执行。"""
     path = tmp_path / "control.sqlite"
     _pre_migration_database(path)
     conn = _open_control_db(path)
     ensure_xhs_control_schema(conn)
     conn.execute("DROP TABLE xhs_discovery_retryable_failures")
-    conn.execute("DELETE FROM schema_migrations WHERE version = 26")
+    conn.execute("DELETE FROM schema_migrations WHERE version = 27")
     conn.commit()
     seen_before = conn.execute("SELECT * FROM xhs_discovery_seen_candidates").fetchall()
 
     ensure_xhs_control_schema(conn)
     ensure_xhs_control_schema(conn)
 
-    assert conn.execute("SELECT name FROM schema_migrations WHERE version = 26").fetchall() == [
+    assert conn.execute("SELECT name FROM schema_migrations WHERE version = 27").fetchall() == [
         ("xhs_discovery_retryable_failures",)
     ]
     columns = [row[1] for row in conn.execute("PRAGMA table_info(xhs_discovery_retryable_failures)")]
@@ -151,11 +151,11 @@ def test_migration_26_adds_the_retry_counter_table_and_keeps_existing_memory(tmp
     assert conn.execute("SELECT COUNT(*) FROM xhs_discovery_retryable_failures").fetchone() == (0,)
 
 
-def test_new_database_records_26(tmp_path):
+def test_new_database_records_27(tmp_path):
     conn = _open_control_db(tmp_path / "fresh.sqlite")
     ensure_xhs_control_schema(conn)
 
-    assert 26 in _versions(conn)
+    assert 27 in _versions(conn)
     assert conn.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='xhs_discovery_retryable_failures'"
     ).fetchone() == (1,)

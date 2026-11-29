@@ -655,10 +655,10 @@ def _retry_rows(s: SimpleNamespace) -> list[tuple]:
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_batch_commit_counts_retryable_ids_once_and_not_after_a_signal(
+def test_batch_commit_writes_seen_but_never_counts_retryable_ids(
     scenario: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, interrupted: bool
 ) -> None:
-    """#257：批次提交与 seen 同一事务给本轮可重试 ID 计一次；收到中断信号后不提交、不计。"""
+    """#257：批次提交发生在本轮结局确定之前，只写 seen、不给可重试 ID 计次；收到中断信号后连 seen 也不提交。"""
     s = scenario
     event = {**s.event, "retryable_candidate_identities": ["retry-note"], "retry_cap_exhausted_count": 0}
     s.state["events"] = [{"type": "adaptive_batch_completed", "details": event}]
@@ -669,11 +669,7 @@ def test_batch_commit_counts_retryable_ids_once_and_not_after_a_signal(
     if interrupted:
         s.guard.signal_received = signal.SIGTERM
     s.committer()
-    s.committer()
 
-    if interrupted:
-        assert not saved(s)["checkpoint_found"]
-        assert _retry_rows(s) == []
-    else:
-        assert _retry_rows(s) == [("retry-note", 1, "run")]
-        assert saved(s)["retryable_failure_candidate_count"] == 1
+    assert _retry_rows(s) == []
+    assert saved(s)["checkpoint_found"] is not interrupted
+    assert saved(s)["retryable_failure_candidate_count"] == 0

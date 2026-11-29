@@ -293,8 +293,11 @@ def commit_child_discovery(
     child_summary_path: str | Path,
     child_summary: Mapping[str, Any],
     imported_completion_verified: bool | None = None,
+    count_retryable_failures: bool = False,
     commit: bool = True,
 ) -> dict[str, Any]:
+    """count_retryable_failures 只由终态提交在本轮没有运行级失败时给出（#257）：会话恶化时的可重试失败可能是假象，
+    以运行级失败结束的轮次整轮不计；批次提交发生在本轮结局确定之前，一律不计。seen 照常写入，不受影响。"""
     import_result = child_summary.get("import_result") or {}
     if import_result.get("reason") == "sqlite_import_failed":
         return {"skipped": True, "reason": "sqlite_import_failed"}
@@ -337,6 +340,7 @@ def commit_child_discovery(
         campaign_summary_path = str(summary_path)
         campaign_candidate_count = int(formal_validation.get("candidate_count") or 0)
 
+    retryable_failures_counted = bool(count_retryable_failures and source_exhausted)
     fingerprint = str(discovery_plan["query_fingerprint"])
     save_checkpoint(
         conn,
@@ -363,7 +367,7 @@ def commit_child_discovery(
         target_key=str(target["target_key"]),
         account_id=account_id,
         query_fingerprint_value=fingerprint,
-        retryable_post_ids=retryable_identities,
+        retryable_post_ids=retryable_identities if retryable_failures_counted else [],
         seen_post_ids=candidate_identities,
         run_id=run_id,
     )
@@ -386,6 +390,7 @@ def commit_child_discovery(
         "campaign_candidate_count": campaign_candidate_count,
         "imported_completion": imported_completion,
         "seen_candidate_count": seen_candidate_count,
+        "retryable_failures_counted": retryable_failures_counted,
         "retryable_failure_count": retryable_failure_count,
         "retry_cap_exhausted_count": int(event.get("retry_cap_exhausted_count") or 0),
     }
