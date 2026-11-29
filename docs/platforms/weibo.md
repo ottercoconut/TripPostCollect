@@ -180,34 +180,47 @@
 - 停止事件的 `skipped_reason_counts`（没有跳过时不写）按原因计数（#235）：`video`、`no_record`、`structural:<码>`、
   `image:<码>`。视频和无记录不是候选失败，计数不改变有效数、候选记忆、重试与来源耗尽；后两类仍按候选失败处理。
 - 去重键为数字 mid（`idstr`）。`note_url` 写成 `https://weibo.com/{uid}/{mblogid}`；`mblogid` 另存，不作为 ID。
+- 本帖的 `statuses/show` 按两种方式认领：响应 `idstr`/`mid` 等于本帖 mid；或请求地址查询参数 `id` 等于本帖 mid
+  （修复链）或卡片 mblogid（点击链）——错误回复不带 ID，只能靠后者（#251、#255）。认领到就停止等待，按形状分流：
+
+  | 认领到的回复 | 结果 |
+  |---|---|
+  | 200、正文 ID 对上 | 正常取数 |
+  | 401/403、429、418/432 | 运行级 `login_required`、`rate_limited`、`blocked_or_forbidden` |
+  | 顶层 `ok=-100`（未登录） | 运行级 `login_required`（#255） |
+  | 200 且顶层 `ok` 为整数 0（已删除或"请到手机客户端查看"） | `detail_show_unavailable`，不可得，不重开（#251，操作人 2026-11-29 决定） |
+  | 其他（400/404/5xx、正文读不出、ID 不符） | `detail_show_error`，可重试（#255） |
+
+  15 秒内认领不到时，先按搜索页同一组常量复查页面是否已转到登录、验证或频控（运行级）；落到微博错误页
+  （`404`、`error`、`pagenotfound`）记 `detail_not_found`，不可得、不重开（#255，与知乎 404 同口径）；否则记
+  `detail_show_missing`。错误与不可得的回复不登记访问，不写入任何记录。`sideUser` 同理：请求 `id` 等于本帖作者
+  的错误回复立即判 `author_profile_missing`，不等满（#256）。
 - 详情候选级失败按 3 次、间隔 1 秒有限重试，然后写 `candidate_skipped` 并进入已处理记忆。候选级失败包括：
   - 找不到卡片时间链接；
   - 新标签没打开；
-  - 等待 15 秒仍截获不到匹配的 `statuses/show`；
-  - 正文为空。
+  - `detail_show_error`、`detail_show_missing`；
+  - 作者资料缺失（`author_profile_missing`，sideUser 没到或出错）。
 
-  例外（#251，操作人 2026-11-29 决定）：本次打开对应的 `statuses/show` 返回 200 且顶层 `ok` 为整数 0（帖子已删除，
-  或"请到手机客户端查看"）时，立即记 `detail_show_unavailable`：照常停留后关闭标签，不再等满 15 秒，不重开，
-  直接写 `candidate_skipped` 并进入已处理记忆。这种回复不带 `idstr`/`mid`，只按请求地址查询参数 `id` 认领，
-  须等于本帖 mid（修复链）或卡片 mblogid（点击链）；认领不上时照旧等待，最终仍为 `detail_show_missing`。
-  `ok` 为其他值（如 `-100`）不算。该回复不登记访问，不写入任何记录。
+  以下确定性失败只打开 1 次、不重开（#251、#255、#256）：`detail_show_unavailable`、`detail_not_found`、正文为空
+  （`detail_content_empty`）、本帖 show 没有作者 ID（`author_profile_missing`）、发帖时间无法解析。
 
   以下是运行级阻断，不写 seen：
   - 详情标签落到登录、访客或安全验证页，或出现频控提示（与搜索页同一组判定常量）；
-  - `statuses/show` 返回 401/403（`login_required`）、429（`rate_limited`）或 418/432（`blocked_or_forbidden`）；
+  - `statuses/show` 返回 401/403、429、418/432，或顶层 `ok=-100`；
   - page/context 被关闭。
 - 搜索和详情都不走浏览器外 HTTP，因此不再产生 `network_unreachable`；正文图片下载仍按
   `image_download_retryable`。
-- `detail_show_missing`、`detail_unavailable`、`detail_show_unavailable`（#251）、`detail_tab_not_opened` 另带一份证据
+- `detail_show_missing`、`detail_unavailable`、`detail_show_unavailable`（#251）、`detail_show_error`、`detail_not_found`、
+  `detail_navigation_error`（#255）、`detail_tab_not_opened` 另带一份证据
   （#235），不改变判定、重试和等待，也不增加请求或访问。重试后取最后一次尝试的证据。只含六个键，取不到为空：
   - `navigation_status`：修复链 `goto` 的状态码；点击链为空；
   - `final_page_kind`：最终地址类型 `detail`、`login`、`error_page`、`search`、`other`、`closed`，不记地址；
-  - `show_responses_unmatched`：本次尝试里没有命中的 `statuses/show` 响应，最多 5 条，每条只有状态码、顶层 `ok`、
-    ID 是否匹配、正文读取失败的类名；
+  - `show_responses_unmatched`：本次尝试里除正常取数与已认领的 `ok=0` 以外的 `statuses/show` 响应（含已认领的错误
+    回复），最多 5 条，每条只有状态码、顶层 `ok`、ID 是否匹配、正文读取失败的类名；
   - `show_request_failures`：同一规则的请求失败次数；
   - `show_response_pending`：记录时是否还有在读正文的 `statuses/show` 响应；
   - `waited_seconds`：等待秒数。
-  截获通道已故障时前述列表为空，仍抛出原来的候选失败。除上面的 `ok=0` 规则外，证据不足以判定帖子已删，
+  截获通道已故障时前述列表为空，仍抛出原来的候选失败。除上面的 `ok=0` 与错误页规则外，证据不足以判定帖子已删，
   不得据此推断。
 - 日志只记录 mid、计数和状态码；不打印整条记录、`statuses/show` 或 `sideUser` 原始响应。头像只在内存中
   用于排除，不进入 `model_dump` 和项目 JSONL。
@@ -303,8 +316,9 @@
   - 截获 `statuses/show` 与 `sideUser`，规则与正式抓取相同，要求目标 mid 一致且正文非空，来源标记为
     `desktop_detail`；
   - 再下载正文图。
-- 导航响应 401/403 记 `login_required`，429 记 `rate_limited`；其他非 2xx 视为该条详情不可用。
-- `detail_show_unavailable`（#251）的目标记为不可得：不计候选失败，列入运行目录 `unavailable_ids.json`，摘要给出
+- 导航响应 401/403 记 `login_required`，429 记 `rate_limited`，418/432 记 `blocked_or_forbidden`（#255，与 show 同口径）；
+  404/410 记 `detail_not_found`（不可得）；5xx 记 `detail_navigation_error`（可重试）；其他非 2xx 记 `detail_unavailable`。
+- `detail_show_unavailable`（#251）与 `detail_not_found`（#255）的目标记为不可得：不计候选失败，列入运行目录 `unavailable_ids.json`，摘要给出
   `unavailable_count`；`--refresh-all` 的逐行结果为 `unavailable`。一批全部不可得时不按没有进展失败。数据库不另记，
   续跑方按 `unavailable_ids.json` 排除，不再重试。
 - 没有产出正式记录的目标逐条写入 `logs/weibo/weibo_repair_outcomes.json`（#235，不含 URL），父摘要的失败项据此填：
