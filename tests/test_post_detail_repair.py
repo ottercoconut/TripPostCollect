@@ -2112,6 +2112,83 @@ def test_batch_runtime_failure_is_not_a_candidate_failure(
     assert by_id["row-c"]["outcome"] == "refreshed"
 
 
+def test_zhihu_refresh_lists_404_and_home_landings_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#254：全量刷新落到 404 页或首页的行单列不可得，不计候选失败。"""
+
+    db_path = tmp_path / "repair.sqlite"
+    _seed_refresh_posts(db_path, ["row-a", "row-b", "row-d"])
+    _redirect_repair_dirs(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", _refresh_argv(db_path))
+
+    def fake_child(command: list[str], **_kwargs: object) -> dict:
+        post_id = _target_post_id(command)
+        if post_id == "row-a":
+            _mark_refreshed(db_path, post_id)
+            payload = {
+                "import_completion_met": True,
+                "formal_validation": {"valid_total_count": 1, "skipped_candidate_failures": []},
+                "import_result": {"processed_rows": 1},
+            }
+            return {
+                "returncode": 0,
+                "stdout": _write_child_summary(tmp_path / "child-a.json", payload),
+                "stderr": "",
+            }
+        if post_id == "row-b":
+            # 子进程按 zhihu_repair_outcomes 的 detail_not_found 把该行列为不可得。
+            payload = {
+                "import_completion_met": False,
+                "formal_validation": {
+                    "stop_reason": "repair_no_valid_detail",
+                    "valid_total_count": 0,
+                    "skipped_candidate_failures": [],
+                },
+                "pagination_evidence": {
+                    "unavailable_candidate_ids": ["row-b"],
+                    "unavailable_candidate_count": 1,
+                },
+            }
+            return {
+                "returncode": 2,
+                "stdout": _write_child_summary(tmp_path / "child-b.json", payload),
+                "stderr": "",
+            }
+        payload = {
+            "import_completion_met": False,
+            "formal_validation": {
+                "valid_total_count": 0,
+                "skipped_candidate_failures": [{
+                    "platform_post_id": "row-d",
+                    "error_code": "detail_entity_missing",
+                }],
+            },
+        }
+        return {
+            "returncode": 2,
+            "stdout": _write_child_summary(tmp_path / "child-d.json", payload),
+            "stderr": "",
+        }
+
+    monkeypatch.setattr(repair, "run_repair_child", fake_child)
+    monkeypatch.setattr(repair, "verify_image_artifacts", lambda *_a, **_k: {"ok": True})
+    monkeypatch.setattr(repair, "verify_image_persistence", lambda *_a, **_k: {"ok": True})
+    exit_code = repair.main()
+    summary, _state = _summary_and_state(tmp_path)
+    by_id = {item["platform_post_id"]: item for item in summary["target_results"]}
+
+    assert exit_code == 0
+    assert summary["candidate_failure_count"] == 1
+    assert [item["platform_post_id"] for item in summary["candidate_failures_sample"]] == ["row-d"]
+    assert summary["unavailable_count"] == 1
+    assert summary["unavailable_ids_sample"] == ["row-b"]
+    assert by_id["row-a"]["outcome"] == "refreshed"
+    assert by_id["row-b"]["outcome"] == "unavailable"
+    assert by_id["row-d"]["outcome"] == "candidate_failed"
+
+
 def _insert_refresh_post(
     conn: sqlite3.Connection,
     *,

@@ -189,6 +189,8 @@ class Page:
             self.initial_text = rule["state"]
         if rule.get("author_links") is not None:
             self.author_links = list(rule["author_links"])
+        if rule.get("markers") is not None:
+            self.markers = dict(rule["markers"])
         status = rule.get("status")
         if status is None:
             return None
@@ -246,7 +248,9 @@ class Context:
         elif self.page.block == "closed":
             detail.closed = True
         else:
-            detail.url = card["href"]
+            # #254：landing 模拟点击后新标签的最终地址（如知乎 404 页或首页），markers 为该页可见特征。
+            detail.url = card.get("landing") or card["href"]
+            detail.markers = dict(card.get("markers") or {})
             detail.initial_text = self.page.state_for(card)
         if self.page.author_block == "no-author":
             detail.author_links = []

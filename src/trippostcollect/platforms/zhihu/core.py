@@ -333,7 +333,8 @@ class ZhihuCrawler:
                                 detail="content_detail_failed",
                                 error_code=exc.code,
                                 attempts=exc.attempts,
-                                retryable=True,
+                                # #254：落到 404 页或首页不可重试，仍照常进入已处理记忆。
+                                retryable=exc.code not in constant.DETAIL_NO_RETRY_CODES,
                                 source_page=requested_page,
                                 discovery_phase=discovery_phase,
                             )
@@ -481,15 +482,17 @@ class ZhihuCrawler:
         await capture.aclose()
 
     def _remember_repair_outcome(self, post_id: str, exc: ZhihuDetailFetchError) -> None:
-        """记下 admit 不可得。不写 seen、排除表或 checkpoint。"""
+        """记下修复目标不可得（准入落点 #209，404 页或首页 #254）。不写 seen、排除表或 checkpoint。"""
 
         identity = str(post_id or "").strip()
-        if not identity or "://" in identity or exc.code not in constant.ADMIT_UNAVAILABLE_CODES:
+        if not identity or "://" in identity or exc.code not in constant.ZHIHU_UNAVAILABLE_CODES:
             return
         item = {
             "platform_post_id": identity,
             "error_code": str(exc.code),
-            "evidence_source": "zhihu_admit",
+            "evidence_source": (
+                "zhihu_admit" if exc.code in constant.ADMIT_UNAVAILABLE_CODES else "zhihu_detail"
+            ),
             "attempts": max(1, int(exc.attempts)),
             "retryable": False,
         }
@@ -547,7 +550,7 @@ class ZhihuCrawler:
             try:
                 result = await self._detail_pages().open_direct(placeholder, full_note_url)
             except ZhihuDetailFetchError as exc:
-                if exc.code in constant.ADMIT_UNAVAILABLE_CODES:
+                if exc.code in constant.ZHIHU_UNAVAILABLE_CODES:
                     self._remember_repair_outcome(content_id, exc)
                     return None
                 if exc.runtime_blocking:

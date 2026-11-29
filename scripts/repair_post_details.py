@@ -50,11 +50,10 @@ from trippostcollect.runtime.process import (
 )
 from trippostcollect.xhs.leases import DeferredTerminationSignals
 from trippostcollect.application.repair import (
-    ADMIT_UNAVAILABLE_CODES,
     FILL_MISSING_FIELDS,
     MISSING_WEIBO_AUTHOR_PLATFORM_ID,
-    WEIBO_UNAVAILABLE_CODES,
     douyin_fill_gate_record,
+    repair_unavailable_codes,
     without_weibo_side_user_fields,
 )
 from trippostcollect.application.visit_gate import validate_content_visits
@@ -979,9 +978,12 @@ def select_admit_seen_targets(
 
 
 def tracks_unavailable(args: argparse.Namespace) -> bool:
-    """知乎准入（#209）和微博（#251）把不可得目标单列，不计候选失败。"""
+    """知乎所有模式（准入 #209；默认修复、全量刷新等 #254）和微博（#251）把不可得目标单列，不计候选失败。
 
-    return bool(getattr(args, "admit_seen", False)) or getattr(args, "platform", "") == "weibo"
+    ``--admit-seen`` 只接受知乎，因此按平台判断即可。
+    """
+
+    return getattr(args, "platform", "") in {"weibo", "zhihu"}
 
 
 def collect_unavailable_ids(summaries: list[dict[str, Any]]) -> list[str]:
@@ -2250,7 +2252,7 @@ def main() -> int:
                 for item in candidate_failures
                 if str(item.get("platform_post_id") or "") not in unavailable_seen
                 and str(item.get("error_code") or "")
-                not in ADMIT_UNAVAILABLE_CODES | WEIBO_UNAVAILABLE_CODES
+                not in repair_unavailable_codes(args.platform)
             ]
 
         if interrupt_signum is None and latch.signal_received is not None:

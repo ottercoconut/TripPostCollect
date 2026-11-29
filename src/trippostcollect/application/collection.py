@@ -814,7 +814,8 @@ def _run_platform_without_policy(
         extra_env["TRIPPOSTCOLLECT_WEIBO_REPAIR_OUTCOMES_PATH"] = str(
             (log_dir / "weibo_repair_outcomes.json").resolve()
         )
-    if platform_key == "zhihu" and getattr(args, "admit_seen", False):
+    if platform_key == "zhihu" and getattr(args, "post_repair", False):
+        # #254：知乎所有修复模式都写回不可得记录，不只准入。
         extra_env["TRIPPOSTCOLLECT_ZHIHU_REPAIR_OUTCOMES_PATH"] = str(
             (log_dir / "zhihu_repair_outcomes.json").resolve()
         )
@@ -1013,7 +1014,7 @@ def _run_platform_without_policy(
     repair_outcomes: list[dict[str, Any]] = []
     if getattr(args, "post_repair", False) and platform_key == "weibo":
         repair_outcomes = load_weibo_repair_outcomes(log_dir / "weibo_repair_outcomes.json")
-    elif getattr(args, "post_repair", False) and platform_key == "zhihu" and getattr(args, "admit_seen", False):
+    elif getattr(args, "post_repair", False) and platform_key == "zhihu":
         repair_outcomes = load_weibo_repair_outcomes(log_dir / "zhihu_repair_outcomes.json")
     fill_observations: list[dict[str, Any]] = []
     if getattr(args, "post_repair", False) and platform_key == "douyin" and getattr(args, "fill_missing", False):
