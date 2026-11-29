@@ -103,8 +103,9 @@ def test_retryable_failure_below_the_cross_run_limit_stays_run_only_and_is_hande
     assert batch["batch_candidate_identity_count"] == 0
 
 
-def test_third_retryable_failure_is_persisted_as_final_and_counted():
-    """此前两轮都可重试失败（已计 2 次）的 ID 第 3 次仍可重试失败：按不可重试写入记忆并计数。"""
+def test_third_retryable_failure_is_marked_cap_exhausted_and_left_to_the_root():
+    """此前两轮都可重试失败（已计 2 次）的 ID 第 3 次仍可重试失败：记为达到上限、本轮已决定，但不进
+    candidate_identities（批次提交不写 seen），交给根 runner 在终态确认本轮没有运行级失败后写入。"""
     events = []
     accumulator = _capped({"third-try": 2, "beyond": 5})
     accumulator.event_sink = lambda kind, details: events.append((kind, details))
@@ -113,21 +114,23 @@ def test_third_retryable_failure_is_persisted_as_final_and_counted():
     _skip(accumulator, "third-try", retryable=True)
     _skip(accumulator, "beyond", retryable=True)
 
+    assert accumulator.is_known("third-try") and accumulator.is_known("beyond")
     assert accumulator.run_only_skipped_identities == set()
-    assert accumulator.seen_candidate_identities == {"third-try", "beyond"}
+    assert accumulator.seen_candidate_identities == set()
     (third, beyond) = [details for kind, details in events if kind == "candidate_skipped"]
-    assert third["retryable"] is False and third["retry_cap_exhausted"] is True
+    assert third["retryable"] is True and third["retry_cap_exhausted"] is True
     assert third["retryable_failure_runs"] == 3
     assert third["error_code"] == "note_detail_not_observed"
     assert beyond["retry_cap_exhausted"] is True
     accumulator.finish_batch(batch_complete=True, discovery_phase="full_scan")
     (batch,) = [details for kind, details in events if kind == "adaptive_batch_completed"]
-    assert batch["candidate_identities"] == ["beyond", "third-try"]
-    assert batch["batch_candidate_identity_count"] == 2
+    assert batch["candidate_identities"] == []
+    assert batch["batch_candidate_identity_count"] == 0
     assert batch["retryable_candidate_identities"] == []
+    assert batch["retry_cap_exhausted_identities"] == ["beyond", "third-try"]
     summary = accumulator.summary()
     assert summary["retry_cap_exhausted_count"] == 2
-    assert summary["retryable_candidate_identities"] == []
+    assert summary["retry_cap_exhausted_identities"] == ["beyond", "third-try"]
 
 
 def test_final_failure_and_success_do_not_use_the_retry_counter():
@@ -165,6 +168,6 @@ def test_general_platform_events_carry_no_retry_counter_fields(platform):
     accumulator.finish_batch(batch_complete=True)
 
     for _kind, details in events:
-        assert not {"retryable_candidate_identities", "retry_cap_exhausted_count", "retryable_failure_runs",
-                    "retry_cap_exhausted"} & set(details)
+        assert not {"retryable_candidate_identities", "retry_cap_exhausted_identities", "retry_cap_exhausted_count",
+                    "retryable_failure_runs", "retry_cap_exhausted"} & set(details)
     assert "retry_cap_exhausted_count" not in accumulator.summary()

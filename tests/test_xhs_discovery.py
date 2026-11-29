@@ -522,7 +522,9 @@ def _commit_event(
     return result
 
 
-def _run_round(conn, tmp_path: Path, run_id: str, *, retryable: dict[str, bool]) -> dict:
+def _run_round(
+    conn, tmp_path: Path, run_id: str, *, retryable: dict[str, bool], runtime_failed: bool = False,
+) -> dict:
     """一轮 child：按根 runner 交给 child 的同一数据库读出此前计数，逐个候选失败，再由根提交停止事件。"""
     fingerprint = xhs_query_fingerprint(target())
     accumulator = AdaptiveAccumulator.for_platform(
@@ -539,8 +541,11 @@ def _run_round(conn, tmp_path: Path, run_id: str, *, retryable: dict[str, bool])
             identity, failure_scope="post", detail="note_detail_unavailable:business_error:-1",
             error_code="detail_request_failed", attempts=1, retryable=is_retryable, discovery_phase="full_scan",
         )
-    accumulator.mark_source_exhausted("has_more_false", source_has_more=False, discovery_phase="full_scan")
-    _commit_event(conn, tmp_path, run_id, accumulator.summary())
+    if runtime_failed:
+        accumulator.mark_runtime_failed("platform_security_limit_300011", discovery_phase="full_scan")
+    else:
+        accumulator.mark_source_exhausted("has_more_false", source_has_more=False, discovery_phase="full_scan")
+    _commit_event(conn, tmp_path, run_id, accumulator.summary(), count=not runtime_failed)
     return accumulator.summary()
 
 
@@ -560,9 +565,8 @@ def test_retryable_id_is_retried_twice_across_runs_then_persisted_as_processed(t
 
     third = _run_round(conn, tmp_path, "run-3", retryable={"flaky": True})
     (failure,) = third["skipped_candidate_failures"]
-    assert failure["retryable"] is False and failure["retry_cap_exhausted"] is True
-    assert failure["retryable_failure_runs"] == 3
-    assert third["retry_cap_exhausted_count"] == 1 and third["candidate_identities"] == ["flaky"]
+    assert failure["retry_cap_exhausted"] is True and failure["retryable_failure_runs"] == 3
+    assert third["retry_cap_exhausted_identities"] == ["flaky"] and third["candidate_identities"] == []
     assert "flaky" in _seen(conn)
     assert _retry_rows(conn) == {}
 
@@ -656,3 +660,40 @@ def test_runs_ending_in_runtime_failure_count_nothing_but_still_write_seen(
     assert result["retryable_failures_counted"] is False and result["retryable_failure_count"] == 0
     assert _retry_rows(conn) == {"a": (1, "run-1", "run-1")}
     assert _seen(conn) == {"decided", "b"}
+
+
+def test_cap_reached_in_a_run_that_ends_in_runtime_failure_is_not_persisted_and_retried_next_run(
+    tmp_path: Path,
+) -> None:
+    """#257（协调者 2026-11-29）：第 3 次失败发生在以运行级失败结束的轮次，不写 seen、计数不变；下一轮照常再试，
+    该轮正常结束时才写入 seen。"""
+    conn = prepare_connection(tmp_path / "retry-cap-runtime-failed.sqlite")
+    _run_round(conn, tmp_path, "run-1", retryable={"flaky": True})
+    _run_round(conn, tmp_path, "run-2", retryable={"flaky": True})
+
+    failed = _run_round(conn, tmp_path, "run-3", retryable={"flaky": True}, runtime_failed=True)
+    assert failed["retry_cap_exhausted_identities"] == ["flaky"]
+    assert "flaky" not in _seen(conn)
+    assert _retry_rows(conn) == {"flaky": (2, "run-1", "run-2")}
+
+    again = _run_round(conn, tmp_path, "run-4", retryable={"flaky": True})
+    assert [item["identity"] for item in again["skipped_candidate_failures"]] == ["flaky"]
+    assert "flaky" in _seen(conn)
+    assert _retry_rows(conn) == {}
+
+
+def test_cap_exhausted_ids_are_written_only_by_a_confirmed_terminal_commit(tmp_path: Path) -> None:
+    conn = prepare_connection(tmp_path / "retry-cap-confirmed.sqlite")
+    event = {"candidate_identities": ["ok"], "retry_cap_exhausted_identities": ["capped"],
+             "retry_cap_exhausted_count": 1}
+
+    unconfirmed = _commit_event(conn, tmp_path, "run-1", event, count=False)
+    assert unconfirmed["retry_cap_exhausted_persisted_count"] == 0 and _seen(conn) == {"ok"}
+    batch_boundary = _commit_event(conn, tmp_path, "run-1", {**event, "stop_reason": "continue",
+                                                             "source_has_more": True})
+    assert batch_boundary["retry_cap_exhausted_persisted_count"] == 0 and _seen(conn) == {"ok"}
+
+    confirmed = _commit_event(conn, tmp_path, "run-1", event)
+    assert confirmed["retry_cap_exhausted_persisted_count"] == 1
+    assert confirmed["seen_candidate_count"] == 2
+    assert _seen(conn) == {"ok", "capped"}

@@ -42,7 +42,8 @@ class AdaptiveAccumulator:
     persist_retryable_skips: bool = True
     run_only_skipped_identities: set[str] = field(default_factory=set)
     # #257：persist_retryable_skips=False 时的跨轮上限。prior_retryable_failures 为此前各轮已计的可重试失败
-    # 次数；已计次数达到 retryable_retry_limit 的 ID 本轮再次可重试失败时改按不可重试写入跨轮记忆。
+    # 次数；已计次数达到 retryable_retry_limit 的 ID 本轮再次可重试失败时记为达到上限：本轮只算已决定，
+    # 不进 candidate_identities（批次提交不写 seen），由根 runner 在终态确认本轮没有运行级失败后写入 seen。
     prior_retryable_failures: dict[str, int] = field(default_factory=dict)
     retryable_retry_limit: int | None = None
     retry_cap_exhausted_identities: set[str] = field(default_factory=set)
@@ -96,6 +97,7 @@ class AdaptiveAccumulator:
                 or identity in self.seen_candidate_identities
                 or identity in self.skipped_candidate_identities
                 or identity in self.run_only_skipped_identities
+                or identity in self.retry_cap_exhausted_identities
             )
         )
 
@@ -160,11 +162,10 @@ class AdaptiveAccumulator:
             failure["retry_cap_exhausted"] = bool(
                 self.retryable_retry_limit is not None and prior >= self.retryable_retry_limit
             )
-            if failure["retry_cap_exhausted"]:
-                failure["retryable"] = False
-                self.retry_cap_exhausted_identities.add(identity)
         self.skipped_candidate_failures.append(failure)
-        if identity and failure["retryable"] and not self.persist_retryable_skips:
+        if failure.get("retry_cap_exhausted"):
+            self.retry_cap_exhausted_identities.add(identity)
+        elif identity and failure["retryable"] and not self.persist_retryable_skips:
             self.run_only_skipped_identities.add(identity)
         elif identity:
             self.skipped_candidate_identities.add(identity)
@@ -391,11 +392,12 @@ class AdaptiveAccumulator:
         return result
 
     def _retryable_fields(self) -> dict[str, Any]:
-        """#257：不写跨轮记忆的可重试 ID 交给根 runner 计次；达到上限转入记忆的个数。通用平台不带这两个键。"""
+        """#257：交给根 runner 的可重试 ID（计次）与达到上限的 ID（终态确认后写 seen）。通用平台不带这些键。"""
         if self.persist_retryable_skips:
             return {}
         return {
             "retryable_candidate_identities": sorted(self.run_only_skipped_identities),
+            "retry_cap_exhausted_identities": sorted(self.retry_cap_exhausted_identities),
             "retry_cap_exhausted_count": len(self.retry_cap_exhausted_identities),
         }
 

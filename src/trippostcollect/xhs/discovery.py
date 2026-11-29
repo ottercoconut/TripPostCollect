@@ -15,8 +15,8 @@ from trippostcollect.scheduler.discovery import query_fingerprint
 from trippostcollect.xhs.engagement import COUNT_RULE
 from trippostcollect.xhs.search_target import target_search_fingerprint_params
 
-# #257（操作人 2026-11-29 决定）：可重试的候选失败跨轮最多再试 2 轮（共 3 次尝试）；第 3 次仍可重试失败时
-# 改按不可重试写入 seen。
+# #257（操作人 2026-11-29 决定）：可重试的候选失败跨轮最多再试 2 轮（共 3 次尝试）；第 3 次仍可重试失败、
+# 且本轮没有运行级失败时，由终态提交按不可重试写入 seen。
 XHS_RETRYABLE_RETRY_LIMIT = 2
 
 
@@ -297,7 +297,8 @@ def commit_child_discovery(
     commit: bool = True,
 ) -> dict[str, Any]:
     """count_retryable_failures 只由终态提交在本轮没有运行级失败时给出（#257）：会话恶化时的可重试失败可能是假象，
-    以运行级失败结束的轮次整轮不计；批次提交发生在本轮结局确定之前，一律不计。seen 照常写入，不受影响。"""
+    以运行级失败结束的轮次整轮不计，达到上限的 ID 也不写 seen、计数不变（下一轮照常再试）；批次提交发生在本轮
+    结局确定之前，同样不计、不写。确认后才给可重试 ID 计一次，并把达到上限的 ID 写入 seen。其余 seen 照常写入。"""
     import_result = child_summary.get("import_result") or {}
     if import_result.get("reason") == "sqlite_import_failed":
         return {"skipped": True, "reason": "sqlite_import_failed"}
@@ -324,6 +325,9 @@ def commit_child_discovery(
     retryable_identities = event.get("retryable_candidate_identities") or []
     if not isinstance(retryable_identities, list):
         raise RuntimeError("XHS pagination retryable candidate identities must be a list")
+    cap_exhausted_identities = event.get("retry_cap_exhausted_identities") or []
+    if not isinstance(cap_exhausted_identities, list):
+        raise RuntimeError("XHS pagination retry cap exhausted identities must be a list")
     imported_completion = bool(child_summary.get("import_completion_met")) and not bool(
         import_result.get("reason")
     )
@@ -341,6 +345,9 @@ def commit_child_discovery(
         campaign_candidate_count = int(formal_validation.get("candidate_count") or 0)
 
     retryable_failures_counted = bool(count_retryable_failures and source_exhausted)
+    persisted_identities = [
+        *candidate_identities, *(cap_exhausted_identities if retryable_failures_counted else []),
+    ]
     fingerprint = str(discovery_plan["query_fingerprint"])
     save_checkpoint(
         conn,
@@ -359,7 +366,7 @@ def commit_child_discovery(
         target_key=str(target["target_key"]),
         account_id=account_id,
         query_fingerprint_value=fingerprint,
-        platform_post_ids=candidate_identities,
+        platform_post_ids=persisted_identities,
         run_id=run_id,
     )
     retryable_failure_count = save_retryable_failures(
@@ -368,7 +375,7 @@ def commit_child_discovery(
         account_id=account_id,
         query_fingerprint_value=fingerprint,
         retryable_post_ids=retryable_identities if retryable_failures_counted else [],
-        seen_post_ids=candidate_identities,
+        seen_post_ids=persisted_identities,
         run_id=run_id,
     )
     update_campaign(
@@ -392,5 +399,6 @@ def commit_child_discovery(
         "seen_candidate_count": seen_candidate_count,
         "retryable_failures_counted": retryable_failures_counted,
         "retryable_failure_count": retryable_failure_count,
-        "retry_cap_exhausted_count": int(event.get("retry_cap_exhausted_count") or 0),
+        "retry_cap_exhausted_count": len(cap_exhausted_identities),
+        "retry_cap_exhausted_persisted_count": len(cap_exhausted_identities) if retryable_failures_counted else 0,
     }

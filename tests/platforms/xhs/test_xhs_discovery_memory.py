@@ -637,7 +637,8 @@ def _retry_counter_db(tmp_path, counts: dict[str, int]) -> str:
 
 @pytest.mark.asyncio
 async def test_worker_reads_prior_counts_and_persists_the_third_retryable_failure(monkeypatch, tmp_path):
-    """#257：child 按 seen 的同一作用域读出此前计数；已计 2 次的 ID 第 3 次可重试失败写入记忆，已计 1 次的仍只算本轮。"""
+    """#257：child 按 seen 的同一作用域读出此前计数；已计 2 次的 ID 第 3 次可重试失败记为达到上限（交根 runner
+    终态确认后写 seen，不进 candidate_identities），已计 1 次的仍只算本轮。"""
     monkeypatch.setenv("TRIPPOSTCOLLECT_DB_PATH", _retry_counter_db(tmp_path, {"third": 2, "second": 1}))
     monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_DISCOVERY_TARGET_KEY", "qingdao_travel")
     monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_ACCOUNT_ID", "xhs-a01")
@@ -649,13 +650,14 @@ async def test_worker_reads_prior_counts_and_persists_the_third_retryable_failur
     await crawler.search()
 
     skipped = {event["identity"]: event for event in events_of(state_path, "candidate_skipped")}
-    assert skipped["third"]["retryable"] is False and skipped["third"]["retry_cap_exhausted"] is True
+    assert skipped["third"]["retry_cap_exhausted"] is True
     assert skipped["third"]["retryable_failure_runs"] == 3
     assert skipped["second"]["retryable"] is True and skipped["second"]["retryable_failure_runs"] == 2
     stopped = last_stop(state_path)
     assert stopped["stop_reason"] == "source_exhausted"
-    assert stopped["candidate_identities"] == ["fine", "third"]
+    assert stopped["candidate_identities"] == ["fine"]
     assert stopped["retryable_candidate_identities"] == ["second"]
+    assert stopped["retry_cap_exhausted_identities"] == ["third"]
     assert stopped["retry_cap_exhausted_count"] == 1
 
 
