@@ -233,8 +233,8 @@ python scripts/repair_post_details.py \
   --dry-run
 ```
 
-正式运行把 `--dry-run` 换成 `--confirm-default-db-repair`。续跑时可把上一轮 `unavailable_ids.json` 传给
-`--exclude-post-ids-file`，已入库的 ID 会自动排除。
+正式运行把 `--dry-run` 换成 `--confirm-default-db-repair`。确认不可得的 ID 写入数据库表 `content_unavailable_targets`（#258），
+以后各模式自动排除；`--exclude-post-ids-file` 仍可额外排除，已入库的 ID 会自动排除。
 
 知乎所有修复模式（默认、`--refresh-all`、准入）都单列不可得（#254）：除上面的准入落点码外，`detail_not_found`、
 `detail_redirect_home` 也不计候选失败，列入 `unavailable_ids.json` 与 `unavailable_count`；`--refresh-all` 逐行结果为

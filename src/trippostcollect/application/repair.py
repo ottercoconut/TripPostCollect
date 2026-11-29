@@ -38,6 +38,21 @@ FILL_UNAVAILABLE_CODES = frozenset({
 # #251：微博 statuses/show 返回 ok=0（已删除或仅客户端可见），操作人 2026-11-29 决定算不可得、不再重试。
 # #255：落到微博错误页或导航 404/410（detail_not_found）同口径。与 platforms/weibo/detail_page.py 保持一致。
 WEIBO_UNAVAILABLE_CODES = frozenset({"detail_show_unavailable", "detail_not_found"})
+# #258：各平台已登记、可写入 content_unavailable_targets 的不可得码；修复入口的不可得单列也用这张表。
+CONTENT_UNAVAILABLE_CODES_BY_PLATFORM: dict[str, frozenset[str]] = {
+    "douyin": FILL_UNAVAILABLE_CODES,
+    "weibo": WEIBO_UNAVAILABLE_CODES,
+    "zhihu": ADMIT_UNAVAILABLE_CODES | ZHIHU_LANDING_UNAVAILABLE_CODES,
+}
+CONTENT_UNAVAILABLE_SOURCES = frozenset({
+    "repair:default",
+    "repair:refresh_all",
+    "repair:admit_seen",
+    "repair:fill_missing",
+    "manual",
+})
+CONTENT_UNAVAILABLE_TABLE = "content_unavailable_targets"
+_UNAVAILABLE_EVIDENCE_FORBIDDEN_KEY_RE = re.compile(r"url|cookie|content|text|html", re.IGNORECASE)
 FILL_MISSING_FIELDS = ("author_profile_url", "author_verified", "content_detail_status")
 _FILL_OBSERVATION_KINDS = frozenset({"observed", "unavailable", "candidate_failed"})
 
@@ -45,11 +60,7 @@ _FILL_OBSERVATION_KINDS = frozenset({"observed", "unavailable", "candidate_faile
 def repair_unavailable_codes(platform: str) -> frozenset[str]:
     """修复入口记为不可得、不计候选失败的错误码，按平台分开（码名不带平台前缀，如 detail_not_found）。"""
 
-    return {
-        "douyin": FILL_UNAVAILABLE_CODES,
-        "weibo": WEIBO_UNAVAILABLE_CODES,
-        "zhihu": ADMIT_UNAVAILABLE_CODES | ZHIHU_LANDING_UNAVAILABLE_CODES,
-    }.get(platform, frozenset())
+    return CONTENT_UNAVAILABLE_CODES_BY_PLATFORM.get(platform, frozenset())
 
 
 # #211：这些作者字段必须来自本次 sideUser，修复回退不得从旧行带回。
@@ -878,6 +889,7 @@ def post_repair_pagination_evidence(
 
     failures: list[dict[str, Any]] = []
     unavailable_ids: list[str] = []
+    unavailable_candidates: list[dict[str, Any]] = []
     for target in targets:
         post_id = str(target.get("platform_post_id") or "")
         if not post_id or post_id in successful_ids:
@@ -929,6 +941,16 @@ def post_repair_pagination_evidence(
             failure["evidence"] = outcome["evidence"]
         if not materialization_failure and error_code in repair_unavailable_codes(platform):
             unavailable_ids.append(post_id)
+            # #258：父进程据此写 content_unavailable_targets。只带码与已清洗的短证据，不带地址。
+            confirmation: dict[str, Any] = {
+                "platform_post_id": post_id,
+                "error_code": error_code,
+                "evidence_source": evidence_source,
+                "attempts": attempts,
+            }
+            if outcome.get("evidence"):
+                confirmation["evidence"] = outcome["evidence"]
+            unavailable_candidates.append(confirmation)
             continue
         failures.append(failure)
     evidence = {
@@ -945,6 +967,7 @@ def post_repair_pagination_evidence(
     if unavailable_ids:
         evidence["unavailable_candidate_ids"] = unavailable_ids
         evidence["unavailable_candidate_count"] = len(unavailable_ids)
+        evidence["unavailable_candidates"] = unavailable_candidates
     return evidence
 
 
@@ -1010,3 +1033,178 @@ def repair_runtime_stop_reason(
     """Keep the repair API while using current-attempt blocker semantics."""
 
     return str(latest_runtime_blocker(records, platforms).get("failure_type") or "")
+
+
+def content_unavailable_table_exists(conn: sqlite3.Connection) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (CONTENT_UNAVAILABLE_TABLE,),
+        ).fetchone()
+    )
+
+
+def load_content_unavailable_targets(
+    conn: sqlite3.Connection,
+    platform: str,
+) -> dict[str, dict[str, Any]]:
+    """#258：同平台已确认不可得的 ID。表还不存在（未 bootstrap 的旧库）时为空。"""
+
+    if not content_unavailable_table_exists(conn):
+        return {}
+    rows = conn.execute(
+        f"""
+        SELECT platform_post_id, web_post_id, reason_code, source, run_id,
+               first_confirmed_at, last_confirmed_at, authorized_by
+        FROM {CONTENT_UNAVAILABLE_TABLE}
+        WHERE platform_key=?
+        """,
+        (platform,),
+    ).fetchall()
+    found: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        post_id = str(row[0] or "").strip()
+        if not post_id:
+            continue
+        found[post_id] = {
+            "web_post_id": row[1],
+            "reason_code": str(row[2] or ""),
+            "source": str(row[3] or ""),
+            "run_id": str(row[4] or ""),
+            "first_confirmed_at": str(row[5] or ""),
+            "last_confirmed_at": str(row[6] or ""),
+            "authorized_by": str(row[7] or ""),
+        }
+    return found
+
+
+def _assert_unavailable_evidence_safe(value: Any, path: str = "evidence") -> None:
+    """证据只能是短码与计数。出现地址、正文或 Cookie 类键时拒绝写入。"""
+
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if _UNAVAILABLE_EVIDENCE_FORBIDDEN_KEY_RE.search(str(key)):
+                raise ValueError(f"content unavailable evidence key is not allowed: {path}.{key}")
+            _assert_unavailable_evidence_safe(item, f"{path}.{key}")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _assert_unavailable_evidence_safe(item, f"{path}[{index}]")
+        return
+    if isinstance(value, str) and ("://" in value or len(value) > 200):
+        raise ValueError(f"content unavailable evidence value is not allowed: {path}")
+    if value is not None and not isinstance(value, (str, int, float, bool)):
+        raise ValueError(f"content unavailable evidence value is not JSON scalar: {path}")
+
+
+def validate_content_unavailable_code(platform: str, reason_code: str) -> None:
+    codes = CONTENT_UNAVAILABLE_CODES_BY_PLATFORM.get(platform)
+    if codes is None:
+        raise ValueError(f"platform has no registered unavailable codes: {platform}")
+    if reason_code not in codes:
+        raise ValueError(
+            f"unavailable code {reason_code!r} is not registered for {platform}: "
+            + ", ".join(sorted(codes))
+        )
+
+
+def record_content_unavailable_targets(
+    conn: sqlite3.Connection,
+    *,
+    platform: str,
+    entries: list[dict[str, Any]],
+    source: str,
+    run_id: str,
+    confirmed_at: str,
+    authorized_by: str | None = None,
+) -> dict[str, list[str]]:
+    """UPSERT 不可得 ID。保留 first_confirmed_at，其余列取本次确认。
+
+    ``entries`` 每项含 ``platform_post_id``、``reason_code``，可带 ``evidence``（dict）。
+    web_post_id 按同平台同 ID 的现有行回填，没有行时留空。调用方负责事务提交。
+    """
+
+    if source not in CONTENT_UNAVAILABLE_SOURCES:
+        raise ValueError(f"unknown content unavailable source: {source}")
+    authorizer = str(authorized_by or "").strip() or None
+    if source == "manual" and authorizer is None:
+        raise ValueError("manual content unavailable entry requires authorized_by")
+    if not str(confirmed_at or "").strip():
+        raise ValueError("content unavailable entry requires confirmed_at")
+    prepared: dict[str, tuple[str, str]] = {}
+    for entry in entries:
+        post_id = str(entry.get("platform_post_id") or "").strip()
+        if not post_id or "://" in post_id or len(post_id) > 64:
+            raise ValueError(f"invalid content unavailable platform_post_id: {post_id!r}")
+        reason_code = str(entry.get("reason_code") or "").strip()
+        validate_content_unavailable_code(platform, reason_code)
+        evidence = entry.get("evidence") or {}
+        if not isinstance(evidence, dict):
+            raise ValueError("content unavailable evidence must be a JSON object")
+        _assert_unavailable_evidence_safe(evidence)
+        prepared[post_id] = (
+            reason_code,
+            json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+    if not prepared:
+        return {"inserted": [], "updated": []}
+    ordered = sorted(prepared)
+    existing: set[str] = set()
+    web_post_ids: dict[str, int] = {}
+    for offset in range(0, len(ordered), 500):
+        chunk = ordered[offset : offset + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        existing.update(
+            str(row[0])
+            for row in conn.execute(
+                f"""
+                SELECT platform_post_id FROM {CONTENT_UNAVAILABLE_TABLE}
+                WHERE platform_key=? AND platform_post_id IN ({placeholders})
+                """,
+                (platform, *chunk),
+            )
+        )
+        for row in conn.execute(
+            f"""
+            SELECT platform_post_id, MIN(id) FROM web_posts
+            WHERE platform_key=? AND platform_post_id IN ({placeholders})
+            GROUP BY platform_post_id
+            """,
+            (platform, *chunk),
+        ):
+            web_post_ids[str(row[0])] = int(row[1])
+    for post_id in ordered:
+        reason_code, evidence_json = prepared[post_id]
+        conn.execute(
+            f"""
+            INSERT INTO {CONTENT_UNAVAILABLE_TABLE}(
+                platform_key, platform_post_id, web_post_id, reason_code, source,
+                evidence_json, run_id, first_confirmed_at, last_confirmed_at, authorized_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(platform_key, platform_post_id) DO UPDATE SET
+                web_post_id=COALESCE(excluded.web_post_id, {CONTENT_UNAVAILABLE_TABLE}.web_post_id),
+                reason_code=excluded.reason_code,
+                source=excluded.source,
+                evidence_json=excluded.evidence_json,
+                run_id=excluded.run_id,
+                last_confirmed_at=excluded.last_confirmed_at,
+                authorized_by=excluded.authorized_by,
+                updated_at=datetime('now')
+            """,
+            (
+                platform,
+                post_id,
+                web_post_ids.get(post_id),
+                reason_code,
+                source,
+                evidence_json,
+                run_id,
+                confirmed_at,
+                confirmed_at,
+                authorizer,
+            ),
+        )
+    return {
+        "inserted": [post_id for post_id in ordered if post_id not in existing],
+        "updated": [post_id for post_id in ordered if post_id in existing],
+    }

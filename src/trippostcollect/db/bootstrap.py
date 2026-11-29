@@ -548,6 +548,11 @@ def ensure_content_schema(
         "INSERT OR IGNORE INTO schema_migrations(version, name) VALUES (?, ?)",
         (19, "post_detail_repair_waivers"),
     )
+    # #258：web_posts.sql 里的 CREATE TABLE IF NOT EXISTS 已建表，这里只登记版本。
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, name) VALUES (?, ?)",
+        (26, "content_unavailable_targets"),
+    )
     ensure_column(conn, "web_posts", "published_at", "TEXT")
     ensure_column(conn, "web_posts", "source_capture_id", "INTEGER REFERENCES ctf_captures(id) ON DELETE SET NULL")
     conn.executescript(_schema_sql(CTF_CAPTURES_SCHEMA))

@@ -319,8 +319,8 @@
 - 导航响应 401/403 记 `login_required`，429 记 `rate_limited`，418/432 记 `blocked_or_forbidden`（#255，与 show 同口径）；
   404/410 记 `detail_not_found`（不可得）；5xx 记 `detail_navigation_error`（可重试）；其他非 2xx 记 `detail_unavailable`。
 - `detail_show_unavailable`（#251）与 `detail_not_found`（#255）的目标记为不可得：不计候选失败，列入运行目录 `unavailable_ids.json`，摘要给出
-  `unavailable_count`；`--refresh-all` 的逐行结果为 `unavailable`。一批全部不可得时不按没有进展失败。数据库不另记，
-  续跑方按 `unavailable_ids.json` 排除，不再重试。
+  `unavailable_count`；`--refresh-all` 的逐行结果为 `unavailable`。一批全部不可得时不按没有进展失败。不再重试。
+  确认后写入数据库表 `content_unavailable_targets`（#258），以后的修复与刷新自动排除，见运维手册「不可得记录」。
 - 没有产出正式记录的目标逐条写入 `logs/weibo/weibo_repair_outcomes.json`（#235，不含 URL），父摘要的失败项据此填：
 
   | 情形 | `error_code` | `evidence_source` |
