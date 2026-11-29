@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import json
 import sqlite3
 from dataclasses import replace
@@ -417,21 +419,21 @@ async def test_missing_card_link_is_a_candidate_failure(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_empty_body_retries_and_bad_created_at_does_not(monkeypatch, tmp_path):
+async def test_empty_body_is_not_retried(monkeypatch, tmp_path):
+    """#256：本帖 show 已对上 ID，正文为空是确定的，不重开。"""
+
     page, capture, _context = _bind(monkeypatch, tmp_path)
     empty = show_body(text="  ")
-    page.plan(
-        [{"url": SHOW, "json": empty}, {"url": SIDE, "json": side_body()}],
-        [{"url": SHOW, "json": empty}, {"url": SIDE, "json": side_body()}],
-        [{"url": SHOW, "json": empty}, {"url": SIDE, "json": side_body()}],
-    )
+    page.plan([{"url": SHOW, "json": empty}, {"url": SIDE, "json": side_body()}])
     try:
         with pytest.raises(WeiboDetailFetchError) as exc_info:
             await WeiboDetailPages(capture, page).open_from_search(_candidate())
     finally:
         await capture.aclose()
     assert exc_info.value.code == DETAIL_CONTENT_EMPTY
-    assert exc_info.value.attempts == 3
+    assert exc_info.value.attempts == 1
+    assert exc_info.value.retryable is False
+    assert page.clicks == 1
 
 
 @pytest.mark.asyncio
@@ -578,20 +580,37 @@ async def test_navigate_blocking_status_is_runtime(monkeypatch, tmp_path, status
 
 
 @pytest.mark.asyncio
-async def test_navigate_other_status_is_unavailable(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("status", "code", "runtime", "retryable"),
+    [
+        (404, "detail_not_found", False, False),
+        (410, "detail_not_found", False, False),
+        (500, "detail_navigation_error", False, True),
+        (503, "detail_navigation_error", False, True),
+        (418, "blocked_or_forbidden", True, False),
+        (432, "blocked_or_forbidden", True, False),
+        (302, DETAIL_UNAVAILABLE, False, False),
+    ],
+)
+async def test_navigate_status_is_classified(monkeypatch, tmp_path, status, code, runtime, retryable):
+    """#255：导航 404/410 记不可得，5xx 可重试，418/432 与 show 同口径判阻断。"""
+
     page, capture, context = _bind(monkeypatch, tmp_path)
 
     def new_page(url="about:blank", *, page=None):
         opened = _detail_load(FakeContext.new_page(context, url, page=page))
-        opened.nav_status = 404
+        opened.nav_status = status
         return opened
 
     context.new_page = new_page
     pages = WeiboDetailPages(capture, page)
     with pytest.raises(WeiboDetailFetchError) as raised:
         await pages.open_by_navigate("https://weibo.com/88/525")
-    assert raised.value.runtime_blocking is False
-    assert raised.value.code == DETAIL_UNAVAILABLE
+    await capture.aclose()
+    assert raised.value.code == code
+    assert raised.value.runtime_blocking is runtime
+    if not runtime:
+        assert raised.value.retryable is retryable
 
 
 @pytest.mark.asyncio
@@ -801,11 +820,11 @@ def _assert_evidence_shape(evidence: dict) -> None:
     ("spec", "expected"),
     [
         (
-            {"url": SHOW, "status": 400, "json": {"ok": 0, "text_raw": "BODYMARKER"}},
+            {"url": SHOW_OTHER, "status": 400, "json": {"ok": 0, "text_raw": "BODYMARKER"}},
             {"status": 400, "ok": 0, "id_matched": False, "body_error": ""},
         ),
         (
-            {"url": SHOW, "status": 404, "json": {"ok": 0}},
+            {"url": SHOW_OTHER, "status": 404, "json": {"ok": 0}},
             {"status": 404, "ok": 0, "id_matched": False, "body_error": ""},
         ),
         (
@@ -814,16 +833,16 @@ def _assert_evidence_shape(evidence: dict) -> None:
             {"status": 200, "ok": 0, "id_matched": False, "body_error": ""},
         ),
         (
-            {"url": SHOW, "status": 200, "json": {"ok": -100, "text_raw": "BODYMARKER"}},
+            {"url": SHOW_OTHER, "status": 200, "json": {"ok": -100, "text_raw": "BODYMARKER"}},
             {"status": 200, "ok": -100, "id_matched": False, "body_error": ""},
         ),
         (
-            {"url": SHOW, "status": 200, "json": {"ok": 1, "idstr": "999", "text_raw": "BODYMARKER"}},
+            {"url": SHOW_OTHER, "status": 200, "json": {"ok": 1, "idstr": "999", "text_raw": "BODYMARKER"}},
             {"status": 200, "ok": 1, "id_matched": False, "body_error": ""},
         ),
         (
             {
-                "url": SHOW,
+                "url": SHOW_OTHER,
                 "status": 200,
                 "body_error": json.JSONDecodeError("BODYMARKER", "doc", 0),
             },
@@ -874,7 +893,7 @@ async def test_unmatched_show_keeps_detail_show_missing(monkeypatch, tmp_path, s
 @pytest.mark.parametrize("status,code", [(401, LOGIN_REQUIRED), (403, LOGIN_REQUIRED), (429, RATE_LIMITED)])
 async def test_show_blocking_status_stays_runtime_without_missing_evidence(monkeypatch, tmp_path, status, code):
     page, capture, _context = _bind(monkeypatch, tmp_path)
-    page.plan([{"url": SHOW, "status": status, "json": {"ok": 0, "text_raw": "BODYMARKER"}}])
+    page.plan([{"url": SHOW_OTHER, "status": status, "json": {"ok": 0, "text_raw": "BODYMARKER"}}])
     try:
         with pytest.raises(WeiboDetailFetchError) as raised:
             await WeiboDetailPages(capture, page).open_from_search(_candidate())
@@ -891,9 +910,9 @@ async def test_show_blocking_status_stays_runtime_without_missing_evidence(monke
 async def test_retry_keeps_only_the_last_attempt_evidence(monkeypatch, tmp_path):
     page, capture, _context = _bind(monkeypatch, tmp_path)
     page.plan(
-        [{"url": SHOW, "status": 404, "json": {"ok": 0}}],
-        [{"url": SHOW, "status": 404, "json": {"ok": 0}}],
-        [{"url": SHOW, "status": 400, "json": {"ok": 0, "text_raw": "BODYMARKER"}}],
+        [{"url": SHOW_OTHER, "status": 404, "json": {"ok": 0}}],
+        [{"url": SHOW_OTHER, "status": 404, "json": {"ok": 0}}],
+        [{"url": SHOW_OTHER, "status": 400, "json": {"ok": 0, "text_raw": "BODYMARKER"}}],
     )
     try:
         with pytest.raises(WeiboDetailFetchError) as raised:
@@ -914,8 +933,8 @@ async def test_unmatched_show_keeps_at_most_five_and_counts_request_failures(mon
     page, capture, _context = _bind(monkeypatch, tmp_path)
     statuses = [400, 404, 410, 422, 451, 500]
     specs = [
-        {"url": SHOW, "failure": "net::ERR_FAILED"},
-        *({"url": SHOW, "status": status, "json": {"ok": 0}} for status in statuses),
+        {"url": SHOW_OTHER, "failure": "net::ERR_FAILED"},
+        *({"url": SHOW_OTHER, "status": status, "json": {"ok": 0}} for status in statuses),
     ]
     page.plan(specs)
     try:
@@ -977,7 +996,7 @@ async def test_navigate_unavailable_records_status_without_extra_wait(monkeypatc
     pages = WeiboDetailPages(capture, page)
     with pytest.raises(WeiboDetailFetchError) as raised:
         await pages.open_by_navigate("https://weibo.com/88/525")
-    assert raised.value.code == DETAIL_UNAVAILABLE
+    assert raised.value.code == "detail_not_found"
     assert raised.value.retryable is False
     assert waits == []
     evidence = raised.value.evidence
@@ -1041,7 +1060,9 @@ async def test_show_missing_page_kind_follows_final_address(monkeypatch, tmp_pat
     finally:
         await capture.aclose()
     evidence = raised.value.evidence
-    assert raised.value.code == DETAIL_SHOW_MISSING
+    # #255：落到错误页记不可得（detail_not_found），其余仍是 detail_show_missing。
+    expected = "detail_not_found" if kind == "error_page" else DETAIL_SHOW_MISSING
+    assert raised.value.code == expected
     assert evidence["final_page_kind"] == kind
     assert evidence["navigation_status"] is None
     blob = json.dumps(evidence, ensure_ascii=False)
@@ -1440,3 +1461,136 @@ async def test_navigate_ok0_show_is_unavailable_at_once(monkeypatch, tmp_path):
     assert exc.retryable is False
     assert exc.evidence["navigation_status"] == 200
     assert exc.evidence["waited_seconds"] < 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"url": SHOW, "status": 400, "json": {"ok": 0, "text_raw": "BODYMARKER"}},
+        {"url": SHOW, "status": 404, "json": {"ok": 0}},
+        {"url": SHOW, "status": 500, "json": {"ok": 0}},
+        {"url": SHOW_MBLOGID, "status": 200, "json": {"ok": 1, "idstr": "999"}},
+        {"url": SHOW, "status": 200, "body_error": json.JSONDecodeError("BODYMARKER", "doc", 0)},
+    ],
+)
+async def test_claimed_error_show_fails_fast_and_lists_evidence(monkeypatch, tmp_path, spec):
+    """#255：本帖的 show 回了错误形状时不等满 15 秒；照常重开，证据里列出该回复。"""
+
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    page.plan([spec], [spec], [spec])
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    exc = raised.value
+    assert exc.code == detail_mod.DETAIL_SHOW_ERROR
+    assert exc.runtime_blocking is False
+    assert exc.attempts == 3
+    evidence = exc.evidence
+    _assert_evidence_shape(evidence)
+    assert evidence["waited_seconds"] < 2
+    assert len(evidence["show_responses_unmatched"]) == 1
+    assert "BODYMARKER" not in json.dumps(evidence, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 400])
+async def test_show_ok_minus_100_is_login_required(monkeypatch, tmp_path, status):
+    """#255：本帖的 show 返回 ok=-100（未登录）判运行级登录失效，不逐条烧掉候选。"""
+
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    page.plan([{"url": SHOW, "status": status, "json": {"ok": -100}}])
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    assert raised.value.runtime_blocking is True
+    assert raised.value.code == LOGIN_REQUIRED
+    assert raised.value.attempts == 1
+    assert page.clicks == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_url", "code", "runtime"),
+    [
+        ("https://weibo.com/404", "detail_not_found", False),
+        ("https://weibo.com/pagenotfound", "detail_not_found", False),
+        ("https://passport.weibo.com/sso/signin", LOGIN_REQUIRED, True),
+        ("https://weibo.com/88/525", DETAIL_SHOW_MISSING, False),
+    ],
+)
+async def test_show_timeout_checks_final_page(monkeypatch, tmp_path, final_url, code, runtime):
+    """#255：等满仍没有本帖 show 时，先看是否转去登录等阻断页，再看是否落到错误页。"""
+
+    page, capture, context = _bind(monkeypatch, tmp_path)
+    monkeypatch.setattr(detail_mod, "DETAIL_RESPONSE_TIMEOUT_SECONDS", 0.05)
+
+    def new_page(url="about:blank", *, page=None):
+        opened = _detail_load(FakeContext.new_page(context, url, page=page))
+        opened.nav_status = 200
+        opened.payloads = []
+
+        async def late_goto(target, **kwargs):
+            opened.url = final_url
+            return type("R", (), {"status": 200})()
+
+        opened.goto = late_goto
+        return opened
+
+    context.new_page = new_page
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_by_navigate("https://weibo.com/88/525")
+    finally:
+        await capture.aclose()
+    assert raised.value.code == code
+    assert raised.value.runtime_blocking is runtime
+
+
+@pytest.mark.asyncio
+async def test_show_without_author_id_is_not_retried(monkeypatch, tmp_path):
+    """#256：本帖 show 没有作者 ID 时重开也一样，只打开 1 次。"""
+
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    body = show_body()
+    body["user"] = {}
+    page.plan([{"url": SHOW, "json": body}])
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    assert raised.value.code == "author_profile_missing"
+    assert raised.value.retryable is False
+    assert page.clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_side_user_error_fails_fast(monkeypatch, tmp_path):
+    """#256：本作者的 sideUser 回了错误形状时不等满 15 秒。"""
+
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    waits: list[float] = []
+    original = capture.channel.wait_for
+
+    async def timed(rule_name, *, after_seq, predicate, timeout):
+        started = asyncio.get_running_loop().time()
+        try:
+            return await original(rule_name, after_seq=after_seq, predicate=predicate, timeout=timeout)
+        finally:
+            waits.append(asyncio.get_running_loop().time() - started)
+
+    capture.channel.wait_for = timed
+    spec = [{"url": SHOW, "json": show_body()}, {"url": SIDE, "status": 200, "json": {"ok": 0}}]
+    page.plan(spec, spec, spec)
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    assert raised.value.code == "author_profile_missing"
+    assert max(waits) < 2

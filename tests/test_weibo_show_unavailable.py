@@ -15,13 +15,16 @@ from trippostcollect.application.repair import (  # noqa: E402
     WEIBO_UNAVAILABLE_CODES,
     post_repair_pagination_evidence,
 )
-from trippostcollect.platforms.weibo.detail_page import DETAIL_SHOW_UNAVAILABLE  # noqa: E402
+from trippostcollect.platforms.weibo.detail_page import (  # noqa: E402
+    DETAIL_NOT_FOUND,
+    DETAIL_SHOW_UNAVAILABLE,
+)
 
 repair = import_module("repair_post_details")
 
 
 def test_code_sets_agree() -> None:
-    assert WEIBO_UNAVAILABLE_CODES == {DETAIL_SHOW_UNAVAILABLE}
+    assert WEIBO_UNAVAILABLE_CODES == {DETAIL_SHOW_UNAVAILABLE, DETAIL_NOT_FOUND}
 
 
 def test_ok0_target_is_listed_unavailable_not_failed() -> None:

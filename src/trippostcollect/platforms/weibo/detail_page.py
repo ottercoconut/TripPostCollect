@@ -57,6 +57,12 @@ DETAIL_UNAVAILABLE = "detail_unavailable"
 # #251：本次打开对应的 statuses/show 返回顶层 ok=0（帖子已删除或仅客户端可见）。
 # 操作人 2026-11-29 决定算不可得，不再重试。
 DETAIL_SHOW_UNAVAILABLE = "detail_show_unavailable"
+# #255：本帖的 show 回了错误形状（非 200、正文读不出、或既不是本帖也不是 ok=0/-100）。立即失败，可重试。
+DETAIL_SHOW_ERROR = "detail_show_error"
+# #255：详情落到微博错误页（404/error/pagenotfound），或修复链导航 404/410。与知乎 404 同口径记不可得。
+DETAIL_NOT_FOUND = "detail_not_found"
+# #255：修复链导航 5xx。可重试。
+DETAIL_NAVIGATION_ERROR = "detail_navigation_error"
 BROWSER_TARGET_CLOSED = "browser_target_closed"
 LOGIN_REQUIRED = "login_required"
 RATE_LIMITED = "rate_limited"
@@ -69,7 +75,12 @@ _EVIDENCE_CODES = frozenset({
     DETAIL_SHOW_MISSING,
     DETAIL_UNAVAILABLE,
     DETAIL_SHOW_UNAVAILABLE,
+    DETAIL_SHOW_ERROR,
+    DETAIL_NOT_FOUND,
+    DETAIL_NAVIGATION_ERROR,
 })
+# 顶层 ok=-100：微博的未登录回复（#255）。按运行级登录失效处理，不当作单条失败烧掉后续候选。
+SHOW_LOGIN_REQUIRED_OK = -100
 _DETAIL_HOSTS = frozenset({"weibo.com", "www.weibo.com"})
 _ERROR_FIRST_SEGMENTS = frozenset({"sorry", "404", "error", "pagenotfound"})
 # 两段路径里这些首段不是作者 uid：资料页 /u/{uid}、专题、接口和错误页。
@@ -225,6 +236,14 @@ def _show_unavailable(item: CapturedResponse) -> bool:
     return item.status == 200 and not item.body_error and isinstance(ok, int) and not isinstance(ok, bool) and ok == 0
 
 
+def _show_ok_for(item: CapturedResponse, mid: str) -> bool:
+    return item.status == 200 and not item.body_error and show_matches(item.json, mid)
+
+
+def _side_ok_for(item: CapturedResponse, user_id: str) -> bool:
+    return item.status == 200 and not item.body_error and side_user_matches(item.json, user_id)
+
+
 def _show_request_id(item: CapturedResponse) -> str:
     """show 请求地址查询参数 ``id`` 的唯一值；缺失或多值时为空。"""
 
@@ -361,10 +380,12 @@ class WeiboDetailPages:
                 raise self._candidate(mid, DETAIL_TAB_NOT_OPENED) from exc
             status = _navigation_status(response)
             self._nav_status = status
-            if status in (401, 403):
-                raise self._runtime(mid, LOGIN_REQUIRED)
-            if status == 429:
-                raise self._runtime(mid, RATE_LIMITED)
+            if status in SHOW_STATUS_CODES:
+                raise self._runtime(mid, SHOW_STATUS_CODES[status])
+            if status in (404, 410):
+                raise self._candidate(mid, DETAIL_NOT_FOUND, retryable=False)
+            if status is not None and status >= 500:
+                raise self._candidate(mid, DETAIL_NAVIGATION_ERROR)
             if status is None or status < 200 or status >= 300:
                 raise self._candidate(mid, DETAIL_UNAVAILABLE, retryable=False)
             return await self._observe_open_detail(
@@ -434,16 +455,30 @@ class WeiboDetailPages:
         if isinstance(show, CapturedResponse) and show.status in SHOW_STATUS_CODES:
             self._record(show, stage="note_detail", subject_id=mid, trigger=trigger_id)
             raise self._runtime(mid, SHOW_STATUS_CODES[show.status])
+        if isinstance(show, CapturedResponse) and _top_ok(show.json) == SHOW_LOGIN_REQUIRED_OK:
+            self._record(show, stage="note_detail", subject_id=mid, trigger=trigger_id)
+            raise self._runtime(mid, LOGIN_REQUIRED)
         if not isinstance(show, CapturedResponse):
+            # 等满仍没有本帖的 show：先看页面是否已转去登录、验证或频控，再看是否落到错误页。
+            await self._raise_if_blocking(detail_page)
             await self._dwell(detail_page, mid)
+            if _final_page_kind(detail_page) == "error_page":
+                raise self._candidate(mid, DETAIL_NOT_FOUND, retryable=False)
             raise self._candidate(mid, DETAIL_SHOW_MISSING)
         if _show_unavailable(show):
             await self._dwell(detail_page, mid)
             raise self._candidate(mid, DETAIL_SHOW_UNAVAILABLE, retryable=False)
+        if not _show_ok_for(show, mid):
+            await self._dwell(detail_page, mid)
+            raise self._candidate(mid, DETAIL_SHOW_ERROR)
         user_id = show_user_id(show.json)
         show_visit = self._record(show, stage="note_detail", subject_id=mid, trigger=trigger_id)
+        if not user_id:
+            # 本帖 show 已到手却没有作者 ID：重开也一样（#256）。
+            await self._dwell(detail_page, mid)
+            raise self._candidate(mid, AUTHOR_PROFILE_MISSING, retryable=False)
         side = await self._wait_side_user(user_id, after_seq)
-        if not isinstance(side, CapturedResponse) or not user_id:
+        if not isinstance(side, CapturedResponse) or not _side_ok_for(side, user_id):
             await self._dwell(detail_page, mid)
             raise self._candidate(mid, AUTHOR_PROFILE_MISSING)
         side_visit = self._record(
@@ -472,7 +507,8 @@ class WeiboDetailPages:
         if parsed.skip_code == CREATED_AT_UNPARSEABLE:
             raise self._candidate(mid, CREATED_AT_UNPARSEABLE, retryable=False)
         if parsed.record is None or parsed.skip_code == DETAIL_CONTENT_EMPTY:
-            raise self._candidate(mid, DETAIL_CONTENT_EMPTY)
+            # 本帖 show 已对上 ID，正文为空是确定的，不重开（#256）。
+            raise self._candidate(mid, DETAIL_CONTENT_EMPTY, retryable=False)
         record = dict(parsed.record)
         record["content_visit_refs"] = refs
         return WeiboOpened(record=record)
@@ -565,19 +601,27 @@ class WeiboDetailPages:
             return False
         if item.status in SHOW_STATUS_CODES:
             return True
-        if item.status != 200 or item.body_error:
-            return False
-        if show_matches(item.json, mid):
+        if item.status == 200 and not item.body_error and show_matches(item.json, mid):
             return True
-        # #251：ok=0 的回复不带 idstr/mid，只能按请求地址里的 id 认领，不认领就照旧等。
-        return _show_unavailable(item) and _show_request_id(item) in {mid, mblogid} - {""}
+        # #251/#255：错误回复不带 idstr/mid，按请求地址里的 id 认领；认领后由调用方按形状分流。
+        return _show_request_id(item) in {mid, mblogid} - {""}
+
+    def _evidence_settled(self, item: Any, mid: str) -> bool:
+        """证据里不列为"未命中"的回复：本帖的正常 show，以及已认领的 ok=0。错误形状照列，便于取证。"""
+
+        if not isinstance(item, CapturedResponse) or item.page_role != "detail":
+            return False
+        if _show_ok_for(item, mid):
+            return True
+        return _show_unavailable(item) and self._show_wanted(item, mid, mblogid=self._mblogid)
 
     def _side_wanted(self, item: Any, user_id: str) -> bool:
         if not isinstance(item, CapturedResponse) or item.page_role != "detail":
             return False
-        if item.status != 200 or item.body_error:
-            return False
-        return side_user_matches(item.json, user_id)
+        if _side_ok_for(item, user_id):
+            return True
+        # #256：错误回复按请求地址里的 id 认领，不再等满。
+        return bool(user_id) and _show_request_id(item) == user_id
 
     def _record(self, captured: CapturedResponse, *, stage: str, subject_id: str, trigger: str) -> str:
         outcome = "ok" if captured.status == 200 and not captured.body_error else "http_error"
@@ -688,7 +732,7 @@ class WeiboDetailPages:
                 if isinstance(item, CaptureFailure):
                     failures += 1
                     continue
-                if not isinstance(item, CapturedResponse) or self._show_wanted(item, mid, mblogid=self._mblogid):
+                if not isinstance(item, CapturedResponse) or self._evidence_settled(item, mid):
                     continue
                 if len(unmatched) >= _UNMATCHED_LIMIT:
                     continue
