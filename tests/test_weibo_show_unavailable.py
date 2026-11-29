@@ -61,10 +61,11 @@ def test_show_missing_stays_a_candidate_failure() -> None:
     assert "unavailable_candidate_ids" not in evidence
 
 
-def test_weibo_tracks_unavailable_other_platforms_only_with_admit() -> None:
+def test_weibo_and_every_zhihu_mode_track_unavailable() -> None:
     assert repair.tracks_unavailable(argparse.Namespace(platform="weibo", admit_seen=False))
     assert repair.tracks_unavailable(argparse.Namespace(platform="zhihu", admit_seen=True))
-    assert not repair.tracks_unavailable(argparse.Namespace(platform="zhihu", admit_seen=False))
+    # #254：知乎默认修复与全量刷新也单列不可得。
+    assert repair.tracks_unavailable(argparse.Namespace(platform="zhihu", admit_seen=False))
     assert not repair.tracks_unavailable(argparse.Namespace(platform="douyin", admit_seen=False))
 
 

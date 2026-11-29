@@ -24,6 +24,12 @@ ADMIT_UNAVAILABLE_CODES = frozenset({
     "admit_not_found",
     "admit_id_mismatch",
 })
+# #254：知乎准入以外的打开落到 404 页或首页。码名不带平台前缀，只对知乎生效。
+# 与 platforms/zhihu/models.py 的同名集合保持一致。
+ZHIHU_LANDING_UNAVAILABLE_CODES = frozenset({
+    "detail_not_found",
+    "detail_redirect_home",
+})
 # #223：作品页拿不到目标，或最终地址离开了 /note/{id}。不计失败。
 FILL_UNAVAILABLE_CODES = frozenset({
     "fill_target_not_in_post_list",
@@ -34,6 +40,16 @@ FILL_UNAVAILABLE_CODES = frozenset({
 WEIBO_UNAVAILABLE_CODES = frozenset({"detail_show_unavailable", "detail_not_found"})
 FILL_MISSING_FIELDS = ("author_profile_url", "author_verified", "content_detail_status")
 _FILL_OBSERVATION_KINDS = frozenset({"observed", "unavailable", "candidate_failed"})
+
+
+def repair_unavailable_codes(platform: str) -> frozenset[str]:
+    """修复入口记为不可得、不计候选失败的错误码，按平台分开（码名不带平台前缀，如 detail_not_found）。"""
+
+    return {
+        "douyin": FILL_UNAVAILABLE_CODES,
+        "weibo": WEIBO_UNAVAILABLE_CODES,
+        "zhihu": ADMIT_UNAVAILABLE_CODES | ZHIHU_LANDING_UNAVAILABLE_CODES,
+    }.get(platform, frozenset())
 
 
 # #211：这些作者字段必须来自本次 sideUser，修复回退不得从旧行带回。
@@ -809,7 +825,7 @@ def zhihu_posted_repair_outcomes(
     records: list[dict[str, Any]],
     platform: str,
 ) -> list[dict[str, Any]] | None:
-    """只读取知乎 admit 子进程写回的不可得记录。没有记录时保持原差额口径。"""
+    """只读取知乎修复子进程写回的不可得记录（准入 #209，404 页或首页 #254）。没有记录时保持原差额口径。"""
 
     if platform != "zhihu":
         return None
@@ -911,7 +927,7 @@ def post_repair_pagination_evidence(
         }
         if outcome.get("evidence"):
             failure["evidence"] = outcome["evidence"]
-        if not materialization_failure and error_code in ADMIT_UNAVAILABLE_CODES | FILL_UNAVAILABLE_CODES | WEIBO_UNAVAILABLE_CODES:
+        if not materialization_failure and error_code in repair_unavailable_codes(platform):
             unavailable_ids.append(post_id)
             continue
         failures.append(failure)

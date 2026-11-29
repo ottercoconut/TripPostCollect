@@ -123,6 +123,36 @@ def admit_landing_shape(url: str) -> str:
     return f"{parsed.scheme}://{host}{path}"
 
 
+def _error_landing(final_url: str, status: int | None) -> str:
+    """知乎 404 页或首页落点：``"not_found"``、``"home"``，其他为空串。
+
+    HTTP 404 先判；只有直开才有导航状态码。404 页按 #209 实测是 ``www.zhihu.com/404``（状态码 200）。
+    """
+
+    if status == 404:
+        return "not_found"
+    parsed = urlsplit(str(final_url or "").split("#", 1)[0])
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host in _ZHIHU_HOSTS and path in {"", "/"}:
+        return "home"
+    if host in _ZHIHU_HOSTS and path == "/404":
+        return "not_found"
+    return ""
+
+
+def classify_detail_landing(final_url: str, status: int | None) -> str:
+    """准入以外的打开（搜索点击、修复直开）落到 404 页或首页时返回不可得码，其他落点返回空串（#254）。
+
+    点击打开的新标签没有导航响应，``status`` 为 None，只看最终地址。
+    """
+
+    return {
+        "not_found": constant.DETAIL_NOT_FOUND,
+        "home": constant.DETAIL_REDIRECT_HOME,
+    }.get(_error_landing(final_url, status), "")
+
+
 def classify_admit_landing(
     final_url: str,
     target_id: str,
@@ -134,16 +164,14 @@ def classify_admit_landing(
     首页、文章页、404、回答 ID 不符或其他落点返回 ``("", 不可得码)``，调用方不得改开别的 URL。
     """
 
-    if status == 404:
+    error_landing = _error_landing(final_url, status)
+    if error_landing == "not_found":
         return "", constant.ADMIT_NOT_FOUND
+    if error_landing == "home":
+        return "", constant.ADMIT_REDIRECT_HOME
     parsed = urlsplit(str(final_url or "").split("#", 1)[0])
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
-    if host in _ZHIHU_HOSTS and path in {"", "/"}:
-        return "", constant.ADMIT_REDIRECT_HOME
-    if host in _ZHIHU_HOSTS and path == "/404":
-        # #209：知乎把找不到的回答跳到自己的 404 页，该页状态码是 200。
-        return "", constant.ADMIT_NOT_FOUND
     if host == "zhuanlan.zhihu.com" or (host in _ZHIHU_HOSTS and _ARTICLE_PATH_RE.fullmatch(path)):
         return "", constant.ADMIT_REDIRECT_ARTICLE
     match = _FINAL_ANSWER_RE.fullmatch(path)
@@ -256,7 +284,7 @@ class ZhihuDetailPages:
             try:
                 return await self._open_once(content, direct_url=direct_url)
             except ZhihuDetailFetchError as exc:
-                if exc.runtime_blocking or exc.code in constant.ADMIT_NO_RETRY_CODES:
+                if exc.runtime_blocking or exc.code in constant.DETAIL_NO_RETRY_CODES:
                     raise
                 last_code = exc.code
                 logger.warning(
@@ -282,10 +310,19 @@ class ZhihuDetailPages:
                 detail_page, trigger_id = await self._click_open(content)
             detail_page = detail_page or self._opened
             await self._wait_loaded(detail_page)
+            # 登录、安全验证与页面关闭先判；落点判定不得掩盖运行级阻断。
             await self._raise_if_blocking(detail_page)
             await self._raise_if_blocking(self.search_page)
             question_from_url = ""
-            if bare_id:
+            if not bare_id:
+                # #254：搜索点击与非准入直开落到 404 页或首页，不读页面、不重开。
+                landing_code = classify_detail_landing(
+                    str(getattr(detail_page, "url", "") or ""),
+                    self._last_direct_status,
+                )
+                if landing_code:
+                    raise self._candidate(content, landing_code)
+            else:
                 question_from_url, landing_code = classify_admit_landing(
                     str(getattr(detail_page, "url", "") or ""),
                     bare_id,
