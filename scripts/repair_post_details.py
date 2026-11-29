@@ -50,9 +50,14 @@ from trippostcollect.runtime.process import (
 )
 from trippostcollect.xhs.leases import DeferredTerminationSignals
 from trippostcollect.application.repair import (
+    CONTENT_UNAVAILABLE_CODES_BY_PLATFORM,
+    CONTENT_UNAVAILABLE_TABLE,
     FILL_MISSING_FIELDS,
     MISSING_WEIBO_AUTHOR_PLATFORM_ID,
+    content_unavailable_table_exists,
     douyin_fill_gate_record,
+    load_content_unavailable_targets,
+    record_content_unavailable_targets,
     repair_unavailable_codes,
     without_weibo_side_user_fields,
 )
@@ -69,6 +74,7 @@ from trippostcollect.application.repair_runtime import (
     print_repair_stream,
     repair_persistence_failure_reason,
     run_repair_child as _run_repair_child_impl,
+    sha256_file,
     tail,
     terminalize_repair_interrupt,
     utc_iso,
@@ -205,6 +211,25 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="JSON array of post ID strings to skip. Zhihu --admit-seen only.",
     )
+    parser.add_argument(
+        "--record-unavailable-ids-file",
+        default="",
+        help=(
+            "JSON array of platform post ID strings to record in "
+            "content_unavailable_targets as manual entries. Writes the table only; "
+            "never opens the platform. Requires --unavailable-code and --authorized-by."
+        ),
+    )
+    parser.add_argument(
+        "--unavailable-code",
+        default="",
+        help="Registered unavailable code for --platform. --record-unavailable-ids-file only.",
+    )
+    parser.add_argument(
+        "--authorized-by",
+        default="",
+        help="Operator who authorized the manual entry. --record-unavailable-ids-file only.",
+    )
     return parser.parse_args()
 
 
@@ -270,6 +295,36 @@ def load_post_detail_repair_waivers(
             "evidence": evidence if isinstance(evidence, dict) else {},
         }
     return waivers
+
+
+def _not_unavailable_sql(conn: sqlite3.Connection, alias: str = "web_posts") -> str:
+    """#258：排除已确认不可得的同平台 ID。表还不存在时不加条件。"""
+
+    if not content_unavailable_table_exists(conn):
+        return ""
+    return f"""
+          AND NOT EXISTS (
+              SELECT 1 FROM {CONTENT_UNAVAILABLE_TABLE} AS u
+              WHERE u.platform_key={alias}.platform_key
+                AND u.platform_post_id={alias}.platform_post_id
+          )"""
+
+
+def _unavailable_rejection(item: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
+    item["reason"] = "content_unavailable"
+    item["content_unavailable"] = {
+        "reason_code": info.get("reason_code") or "",
+        "source": info.get("source") or "",
+        "run_id": info.get("run_id") or "",
+        "first_confirmed_at": info.get("first_confirmed_at") or "",
+        "last_confirmed_at": info.get("last_confirmed_at") or "",
+    }
+    return item
+
+
+def _record_exclusion(stats: dict[str, int] | None, count: int) -> None:
+    if stats is not None:
+        stats["excluded_unavailable_count"] = count
 
 
 def waive_post_detail_repairs(
@@ -395,8 +450,12 @@ def select_fill_missing_targets(
     *,
     post_ids: list[str],
     max_items: int,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """抖音 web_posts 里主页、认证或详情状态有空缺的行。豁免表仍拒绝。"""
+    """抖音 web_posts 里主页、认证或详情状态有空缺的行。豁免表仍拒绝。
+
+    不可得表（#258）里的 ID 不进目标、不计 pending；显式 ``--post-id`` 指定时记 rejected。
+    """
 
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
@@ -410,14 +469,28 @@ def select_fill_missing_targets(
         ORDER BY id
         """
     ).fetchall()
-    pending = len(rows)
+    unavailable = load_content_unavailable_targets(conn, "douyin")
+    pending = sum(
+        1 for row in rows if str(row["platform_post_id"] or "").strip() not in unavailable
+    )
     requested = {str(value).strip() for value in post_ids if str(value).strip()}
     waivers = load_post_detail_repair_waivers(conn, "douyin")
     targets: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    excluded = 0
     for row in rows:
         post_id = str(row["platform_post_id"] or "").strip()
         if requested and post_id not in requested:
+            continue
+        if post_id in unavailable:
+            excluded += 1
+            if requested:
+                rejected.append(
+                    _unavailable_rejection(
+                        {"web_post_id": int(row["id"]), "platform_post_id": post_id},
+                        unavailable[post_id],
+                    )
+                )
             continue
         missing = _missing_fields_for_row(row)
         detail_target = f"https://www.douyin.com/note/{post_id}" if re.fullmatch(r"[0-9]+", post_id) else None
@@ -450,6 +523,7 @@ def select_fill_missing_targets(
             targets.append(item)
     if max_items > 0:
         targets = targets[:max_items]
+    _record_exclusion(stats, excluded)
     return targets, rejected, pending
 
 
@@ -773,7 +847,10 @@ def select_targets(
     post_ids: list[str],
     max_items: int,
     refresh_all: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """默认与全量刷新选目标。不可得表（#258）里的 ID 不进目标、不计 pending。"""
+
     rows = conn.execute(
         f"""
         SELECT id, platform_post_id, canonical_url, keyword, artifact_dir,
@@ -787,14 +864,28 @@ def select_targets(
         """,
         (platform,),
     ).fetchall()
-    pending_count = len(rows)
+    unavailable = load_content_unavailable_targets(conn, platform)
+    pending_count = sum(
+        1 for row in rows if str(row["platform_post_id"] or "").strip() not in unavailable
+    )
     requested = {str(value).strip() for value in post_ids if str(value).strip()}
     waivers = load_post_detail_repair_waivers(conn, platform)
     targets: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    excluded = 0
     for row in rows:
         post_id = str(row["platform_post_id"] or "").strip()
         if requested and post_id not in requested:
+            continue
+        if post_id in unavailable:
+            excluded += 1
+            if requested:
+                rejected.append(
+                    _unavailable_rejection(
+                        {"web_post_id": int(row["id"]), "platform_post_id": post_id},
+                        unavailable[post_id],
+                    )
+                )
             continue
         detail_target, reason = _detail_target(
             platform,
@@ -835,18 +926,23 @@ def select_targets(
             rejected.append(item)
     if max_items > 0:
         targets = targets[:max_items]
+    _record_exclusion(stats, excluded)
     return targets, rejected, pending_count
 
 
-def load_exclude_post_ids(path_value: str) -> set[str]:
+def load_post_ids_file(path_value: str, label: str) -> set[str]:
     path = Path(path_value).expanduser()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"invalid exclude post ids file: {path}: {exc}") from exc
+        raise SystemExit(f"invalid {label} file: {path}: {exc}") from exc
     if not isinstance(payload, list) or any(not isinstance(item, str) for item in payload):
-        raise SystemExit("exclude post ids file must be a JSON array of strings")
+        raise SystemExit(f"{label} file must be a JSON array of strings")
     return {item.strip() for item in payload if item.strip()}
+
+
+def load_exclude_post_ids(path_value: str) -> set[str]:
+    return load_post_ids_file(path_value, "exclude post ids")
 
 
 def _job_keyword(params_json: str) -> str:
@@ -869,11 +965,13 @@ def select_admit_seen_targets(
     post_ids: list[str],
     max_items: int,
     exclude_ids: set[str],
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """从指定知乎任务的已见候选里选出尚未入库的纯数字回答 ID。
 
     只读。keyword 取该 ID 最早 ``first_seen_at`` 那条候选所属任务的 ``params_json.keyword``。
     取不到就不猜，记为 ``admit_keyword_missing``。已入库、排除表、非数字和续跑排除文件都不进入目标。
+    不可得表（#258）里的 ID 也不进入目标；显式 ``--post-id`` 指定时记 rejected。
     """
 
     ordered: list[int] = []
@@ -947,15 +1045,27 @@ def select_admit_seen_targets(
         )
         if str(row[0] or "").strip()
     }
+    unavailable = load_content_unavailable_targets(conn, "zhihu")
     requested = {str(value).strip() for value in post_ids if str(value).strip()}
     targets: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    unavailable_excluded = 0
     for post_id in sorted(earliest, key=lambda item: (str(earliest[item]["first_seen_at"] or ""), item)):
         if requested and post_id not in requested:
             continue
         if not re.fullmatch(r"[0-9]+", post_id):
             continue
         if post_id in stored or post_id in excluded or post_id in exclude_ids:
+            continue
+        if post_id in unavailable:
+            unavailable_excluded += 1
+            if requested:
+                rejected.append(
+                    _unavailable_rejection(
+                        {"platform_post_id": post_id, "admit": True},
+                        unavailable[post_id],
+                    )
+                )
             continue
         row = earliest[post_id]
         keyword = keywords.get(int(row["job_id"]), "")
@@ -974,6 +1084,7 @@ def select_admit_seen_targets(
     pending_count = len(targets)
     if max_items > 0:
         targets = targets[:max_items]
+    _record_exclusion(stats, unavailable_excluded)
     return targets, rejected, pending_count
 
 
@@ -1004,6 +1115,126 @@ def collect_unavailable_ids(summaries: list[dict[str, Any]]) -> list[str]:
                 seen.add(post_id)
                 found.append(post_id)
     return found
+
+
+def collect_unavailable_confirmations(summaries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """#258：child 摘要里带不可得码的确认（``unavailable_candidates``）。缺码的 ID 不收。"""
+
+    found: dict[str, dict[str, Any]] = {}
+    for summary in summaries:
+        if not isinstance(summary, dict):
+            continue
+        evidence = summary.get("pagination_evidence")
+        if not isinstance(evidence, dict):
+            validation = summary.get("formal_validation")
+            evidence = validation.get("pagination_evidence") if isinstance(validation, dict) else None
+        if not isinstance(evidence, dict):
+            continue
+        for item in evidence.get("unavailable_candidates") or []:
+            if not isinstance(item, dict):
+                continue
+            post_id = str(item.get("platform_post_id") or "").strip()
+            code = str(item.get("error_code") or "").strip()
+            if post_id and code and post_id not in found:
+                found[post_id] = item
+    return found
+
+
+def unavailable_confirmations_for_run(
+    args: argparse.Namespace,
+    *,
+    targets: list[dict[str, Any]],
+    child_summaries: list[dict[str, Any]],
+    skip_ids: set[str],
+) -> list[dict[str, Any]]:
+    """本轮可写入不可得表的确认。
+
+    只收本轮目标里、正常结束的批次（不在 ``skip_ids``：未派发或整批运行级失败）中平台给出、
+    且码已登记的不可得。运行级阻断批次里的不可得可能是登录或验证造成的假象，不写表。
+    """
+
+    codes = CONTENT_UNAVAILABLE_CODES_BY_PLATFORM.get(args.platform, frozenset())
+    target_ids = [str(item.get("platform_post_id") or "") for item in targets]
+    entries: list[dict[str, Any]] = []
+    if args.fill_missing:
+        observations = collect_fill_observations(child_summaries)
+        for post_id in target_ids:
+            observation = observations.get(post_id) or {}
+            code = str(observation.get("error_code") or "")
+            if post_id in skip_ids or observation.get("kind") != "unavailable" or code not in codes:
+                continue
+            entries.append(
+                {
+                    "platform_post_id": post_id,
+                    "reason_code": code,
+                    "evidence": {"error_code": code, "evidence_source": "douyin_fill"},
+                }
+            )
+        return entries
+    if not tracks_unavailable(args):
+        return entries
+    confirmations = collect_unavailable_confirmations(child_summaries)
+    for post_id in target_ids:
+        item = confirmations.get(post_id) or {}
+        code = str(item.get("error_code") or "")
+        if post_id in skip_ids or code not in codes:
+            continue
+        evidence: dict[str, Any] = {
+            "error_code": code,
+            "evidence_source": str(item.get("evidence_source") or ""),
+            "attempts": item.get("attempts"),
+        }
+        if isinstance(item.get("evidence"), dict):
+            evidence["detail"] = item["evidence"]
+        entries.append({"platform_post_id": post_id, "reason_code": code, "evidence": evidence})
+    return entries
+
+
+def selection_name(args: argparse.Namespace) -> str:
+    if args.fill_missing:
+        return "fill_missing"
+    if args.admit_seen:
+        return "admit_seen"
+    if args.refresh_all:
+        return "refresh_all"
+    return "pending_detail"
+
+
+def unavailable_source(args: argparse.Namespace) -> str:
+    selection = selection_name(args)
+    return "repair:default" if selection == "pending_detail" else f"repair:{selection}"
+
+
+def persist_run_unavailable(
+    db_path: Path,
+    *,
+    platform: str,
+    entries: list[dict[str, Any]],
+    source: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """在一个事务里 UPSERT 本轮确认。调用方已做备份。"""
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        written = record_content_unavailable_targets(
+            conn,
+            platform=platform,
+            entries=entries,
+            source=source,
+            run_id=run_id,
+            confirmed_at=utc_iso(),
+        )
+        conn.commit()
+    recorded = sorted(written["inserted"] + written["updated"])
+    return {
+        "table": CONTENT_UNAVAILABLE_TABLE,
+        "source": source,
+        "recorded_count": len(recorded),
+        "inserted_count": len(written["inserted"]),
+        "updated_count": len(written["updated"]),
+        "recorded_ids_sample": recorded[:20],
+    }
 
 
 def partition_unrecovered_ids(
@@ -1051,6 +1282,15 @@ def chunked(values: list[dict[str, Any]], size: int) -> list[list[dict[str, Any]
 def all_rejected_targets_waived(rejected: list[dict[str, Any]]) -> bool:
     return bool(rejected) and all(
         item.get("reason") == "post_detail_repair_waived" for item in rejected
+    )
+
+
+def all_rejected_targets_excluded(rejected: list[dict[str, Any]]) -> bool:
+    """显式指定的目标全是豁免或已确认不可得（#258）时，按空操作完成，不判失败。"""
+
+    return bool(rejected) and all(
+        item.get("reason") in {"post_detail_repair_waived", "content_unavailable"}
+        for item in rejected
     )
 
 
@@ -1232,6 +1472,36 @@ def pending_count(
         SELECT COUNT(*)
         FROM web_posts
         WHERE platform_key=?
+          AND {predicate}{_not_unavailable_sql(conn)}
+        """,
+        (platform,),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def unavailable_pending_count(
+    conn: sqlite3.Connection,
+    platform: str,
+    *,
+    refresh_all: bool = False,
+    fill_missing: bool = False,
+) -> int:
+    """满足本模式选择条件、但因已在不可得表（#258）而被排除的行数。"""
+
+    if not content_unavailable_table_exists(conn):
+        return 0
+    predicate = (
+        _fill_missing_predicate("p.raw_sample_json")
+        if fill_missing
+        else _selection_predicate(refresh_all, platform=platform, column="p.raw_sample_json")
+    )
+    row = conn.execute(
+        f"""
+        SELECT COUNT(*)
+        FROM web_posts AS p
+        JOIN {CONTENT_UNAVAILABLE_TABLE} AS u
+          ON u.platform_key=p.platform_key AND u.platform_post_id=p.platform_post_id
+        WHERE p.platform_key=?
           AND {predicate}
         """,
         (platform,),
@@ -1260,7 +1530,7 @@ def waived_pending_count(
               _fill_missing_predicate("p.raw_sample_json")
               if fill_missing
               else _selection_predicate(refresh_all, platform=platform, column="p.raw_sample_json")
-          )}
+          )}{_not_unavailable_sql(conn, "p")}
         """,
         (platform,),
     ).fetchone()
@@ -1658,6 +1928,171 @@ def _dedupe_summary(
     }
 
 
+def _validate_record_unavailable_args(args: argparse.Namespace) -> None:
+    """手工登记不可得（#258）只写表，不与任何选目标或访问参数组合。"""
+
+    record_file = str(getattr(args, "record_unavailable_ids_file", "") or "")
+    code = str(getattr(args, "unavailable_code", "") or "").strip()
+    authorized_by = str(getattr(args, "authorized_by", "") or "").strip()
+    if not record_file:
+        if code or authorized_by:
+            raise SystemExit(
+                "--unavailable-code and --authorized-by require --record-unavailable-ids-file"
+            )
+        return
+    if not code:
+        raise SystemExit("--record-unavailable-ids-file requires --unavailable-code")
+    if not authorized_by:
+        raise SystemExit("--record-unavailable-ids-file requires --authorized-by")
+    codes = CONTENT_UNAVAILABLE_CODES_BY_PLATFORM.get(args.platform, frozenset())
+    if code not in codes:
+        raise SystemExit(
+            f"--unavailable-code {code} is not registered for {args.platform}; allowed: "
+            + ", ".join(sorted(codes))
+        )
+    conflicts = [
+        name
+        for name, active in (
+            ("--refresh-all", args.refresh_all),
+            ("--dedupe-images", args.dedupe_images),
+            ("--fill-missing", getattr(args, "fill_missing", False)),
+            ("--admit-seen", getattr(args, "admit_seen", False)),
+            ("--admit-seen-job", bool(getattr(args, "admit_seen_job_ids", None))),
+            ("--exclude-post-ids-file", bool(getattr(args, "exclude_post_ids_file", ""))),
+            ("--keep-stored-images", args.keep_stored_images),
+            ("--post-id", bool(args.post_ids)),
+            ("--max-items", bool(args.max_items)),
+        )
+        if active
+    ]
+    if conflicts:
+        raise SystemExit(
+            "--record-unavailable-ids-file cannot be combined with " + ", ".join(conflicts)
+        )
+
+
+def run_record_unavailable(args: argparse.Namespace) -> int:
+    """手工登记平台已确认不可得的 ID（历史回填）。不访问平台，ID 不必在 web_posts 中。"""
+
+    db_path = Path(args.db).expanduser().resolve()
+    _require_default_db_confirmation(args, db_path)
+    if not db_path.is_file():
+        raise SystemExit(f"database does not exist: {db_path}")
+    ids_path = Path(args.record_unavailable_ids_file).expanduser()
+    post_ids = sorted(load_post_ids_file(str(ids_path), "record unavailable ids"))
+    if not post_ids:
+        raise SystemExit("record unavailable ids file contains no IDs")
+    invalid = [post_id for post_id in post_ids if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", post_id)]
+    if invalid:
+        raise SystemExit(f"record unavailable ids file has invalid IDs: {invalid[:10]}")
+    code = str(args.unavailable_code).strip()
+    authorized_by = str(args.authorized_by).strip()
+    run_id = f"{args.platform}-unavailable-{utc_stamp()}"
+    run_dir = ensure_dir(POST_DETAIL_REPAIR_OUTPUT / run_id)
+    summary_path = run_dir / "run_summary.json"
+    backup_path = POST_DETAIL_REPAIR_BACKUP_ROOT / run_id / db_path.name
+    evidence = {"ids_file_sha256": sha256_file(ids_path), "id_count": len(post_ids)}
+
+    def read_state(conn: sqlite3.Connection) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        existing = load_content_unavailable_targets(conn, args.platform)
+        stored: set[str] = set()
+        for offset in range(0, len(post_ids), 500):
+            chunk = post_ids[offset : offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            stored.update(
+                str(row[0])
+                for row in conn.execute(
+                    f"""
+                    SELECT platform_post_id FROM web_posts
+                    WHERE platform_key=? AND platform_post_id IN ({placeholders})
+                    """,
+                    (args.platform, *chunk),
+                )
+            )
+        return existing, stored
+
+    summary: dict[str, Any] = {
+        "run_id": run_id,
+        "job_kind": "content_unavailable_record",
+        "platform": args.platform,
+        "db": str(db_path),
+        "table": CONTENT_UNAVAILABLE_TABLE,
+        "source": "manual",
+        "reason_code": code,
+        "authorized_by": authorized_by,
+        "ids_file": str(ids_path),
+        "evidence": evidence,
+        "id_count": len(post_ids),
+        "dry_run": bool(args.dry_run),
+        "platform_access": False,
+        "started_at": utc_iso(),
+    }
+    if args.dry_run:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            existing, stored = read_state(conn)
+        new_ids = [post_id for post_id in post_ids if post_id not in existing]
+        summary.update(
+            {
+                "status": "planned",
+                "planned_insert_count": len(new_ids),
+                "planned_update_count": len(post_ids) - len(new_ids),
+                "without_web_post_count": sum(1 for post_id in post_ids if post_id not in stored),
+                "ids_sample": post_ids[:20],
+                "finished_at": utc_iso(),
+            }
+        )
+        write_json(summary_path, summary)
+        print(json.dumps({**summary, "summary": str(summary_path)}, ensure_ascii=False, indent=2))
+        return 0
+
+    bootstrap_database(db_path, sync_jobs=False)
+    backup = create_sqlite_backup(db_path, backup_path)
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _existing, stored = read_state(conn)
+            written = record_content_unavailable_targets(
+                conn,
+                platform=args.platform,
+                entries=[
+                    {"platform_post_id": post_id, "reason_code": code, "evidence": evidence}
+                    for post_id in post_ids
+                ],
+                source="manual",
+                run_id=run_id,
+                confirmed_at=utc_iso(),
+                authorized_by=authorized_by,
+            )
+            conn.commit()
+    except (sqlite3.Error, ValueError) as exc:
+        summary.update(
+            {
+                "status": "failed",
+                "error": f"content_unavailable_record_failed:{type(exc).__name__}:{exc}",
+                "backup": backup,
+                "finished_at": utc_iso(),
+            }
+        )
+        write_json(summary_path, summary)
+        print(json.dumps({**summary, "summary": str(summary_path)}, ensure_ascii=False, indent=2))
+        return 2
+    summary.update(
+        {
+            "status": "completed",
+            "backup": backup,
+            "inserted_count": len(written["inserted"]),
+            "updated_count": len(written["updated"]),
+            "inserted_ids_sample": written["inserted"][:20],
+            "updated_ids_sample": written["updated"][:20],
+            "without_web_post_count": sum(1 for post_id in post_ids if post_id not in stored),
+            "finished_at": utc_iso(),
+        }
+    )
+    write_json(summary_path, summary)
+    print(json.dumps({**summary, "summary": str(summary_path)}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _validate_repair_modes(args: argparse.Namespace) -> None:
     fill_missing = bool(getattr(args, "fill_missing", False))
     admit = bool(getattr(args, "admit_seen", False))
@@ -1864,6 +2299,9 @@ def main() -> int:
     args = parse_args()
     if args.request_pause:
         return _request_pause(args)
+    _validate_record_unavailable_args(args)
+    if args.record_unavailable_ids_file:
+        return run_record_unavailable(args)
     _validate_repair_modes(args)
     if args.dedupe_images:
         return run_zhihu_image_dedupe(args)
@@ -1882,6 +2320,7 @@ def main() -> int:
     summary_path = run_dir / "run_summary.json"
     backup_path = POST_DETAIL_REPAIR_BACKUP_ROOT / run_id / db_path.name
 
+    selection_stats: dict[str, int] = {"excluded_unavailable_count": 0}
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         if args.admit_seen:
@@ -1896,6 +2335,7 @@ def main() -> int:
                 post_ids=args.post_ids,
                 max_items=args.max_items,
                 exclude_ids=exclude_ids,
+                stats=selection_stats,
             )
             initial_waived_pending = 0
         elif args.fill_missing:
@@ -1903,6 +2343,7 @@ def main() -> int:
                 conn,
                 post_ids=args.post_ids,
                 max_items=args.max_items,
+                stats=selection_stats,
             )
             initial_waived_pending = waived_pending_count(
                 conn,
@@ -1916,6 +2357,7 @@ def main() -> int:
                 post_ids=args.post_ids,
                 max_items=args.max_items,
                 refresh_all=args.refresh_all,
+                stats=selection_stats,
             )
             initial_waived_pending = waived_pending_count(
                 conn,
@@ -1924,6 +2366,10 @@ def main() -> int:
             )
     selected_waived = [
         item for item in rejected if item.get("reason") == "post_detail_repair_waived"
+    ]
+    excluded_unavailable_count = int(selection_stats.get("excluded_unavailable_count") or 0)
+    selected_unavailable = [
+        item for item in rejected if item.get("reason") == "content_unavailable"
     ]
 
     manifest_path = write_json(
@@ -1989,6 +2435,10 @@ def main() -> int:
         "initial_waived_pending_count": initial_waived_pending,
         "initial_unwaived_pending_count": max(0, initial_pending - initial_waived_pending),
         "selected_waived_count": len(selected_waived),
+        "excluded_unavailable_count": excluded_unavailable_count,
+        "selected_unavailable_rejected_count": len(selected_unavailable),
+        "unavailable_table": CONTENT_UNAVAILABLE_TABLE,
+        "unavailable_source": unavailable_source(args),
         "batch_size": args.batch_size,
         "batch_count": len(batch_plans),
         "headed": not args.headless,
@@ -1998,15 +2448,7 @@ def main() -> int:
         "backup_path": str(backup_path),
         "manifest": str(manifest_path),
         "commands": str(commands_path),
-        "selection": (
-            "fill_missing"
-            if args.fill_missing
-            else "admit_seen"
-            if args.admit_seen
-            else "refresh_all"
-            if args.refresh_all
-            else "pending_detail"
-        ),
+        "selection": selection_name(args),
         "keep_stored_images": bool(args.keep_stored_images),
     }
     state = FrozenExecutionState.create(
@@ -2030,6 +2472,7 @@ def main() -> int:
         "rejected_sample": rejected[:10],
         "started_at": utc_iso(),
         "keep_stored_images": bool(args.keep_stored_images),
+        "excluded_unavailable_count": excluded_unavailable_count,
         "images_downloaded": 0,
         "images_reused": 0,
     }
@@ -2064,6 +2507,30 @@ def main() -> int:
     if not targets:
         if all_rejected_targets_waived(rejected):
             reason = "no_actionable_repair_targets_all_waived"
+            _complete_no_op(state, reason=reason)
+            summary = {
+                **base_summary,
+                "status": "completed",
+                "no_op": True,
+                "no_op_reason": reason,
+                "remaining_pending_count": initial_pending,
+                "remaining_waived_pending_count": initial_waived_pending,
+                "remaining_unwaived_pending_count": max(
+                    0, initial_pending - initial_waived_pending
+                ),
+                "finished_at": utc_iso(),
+            }
+            write_json(summary_path, summary)
+            print(
+                json.dumps(
+                    {**summary, "summary": str(summary_path)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if all_rejected_targets_excluded(rejected):
+            reason = "no_actionable_repair_targets_all_excluded"
             _complete_no_op(state, reason=reason)
             summary = {
                 **base_summary,
@@ -2127,6 +2594,7 @@ def main() -> int:
     pause_info: dict[str, Any] | None = None
     fatal_error = ""
     outcome = "failed"
+    unavailable_record: dict[str, Any] | None = None
     interrupt_signum: int | None = None
     forced_termination = False
     interrupt_exception = ""
@@ -2254,6 +2722,24 @@ def main() -> int:
                 and str(item.get("error_code") or "")
                 not in repair_unavailable_codes(args.platform)
             ]
+
+        # #258：已正常结束批次里平台确认的不可得是真实确认数据。中断、运行级阻断或后续
+        # 校验失败都不撤销它们，在这里先写表；未派发和整批运行级失败的批次不写。
+        unavailable_entries = unavailable_confirmations_for_run(
+            args,
+            targets=targets,
+            child_summaries=child_summaries,
+            skip_ids=not_attempted_ids | batch_runtime_failed_ids,
+        )
+        if unavailable_entries:
+            unavailable_record = persist_run_unavailable(
+                db_path,
+                platform=args.platform,
+                entries=unavailable_entries,
+                source=unavailable_source(args),
+                run_id=run_id,
+            )
+            state.append_event("post_detail_repair_unavailable_recorded", dict(unavailable_record))
 
         if interrupt_signum is None and latch.signal_received is not None:
             interrupt_signum = int(latch.signal_received)
@@ -2562,6 +3048,16 @@ def main() -> int:
                     refresh_all=args.refresh_all,
                     fill_missing=args.fill_missing,
                 )
+                final_excluded_unavailable = (
+                    None
+                    if args.admit_seen
+                    else unavailable_pending_count(
+                        conn,
+                        args.platform,
+                        refresh_all=args.refresh_all,
+                        fill_missing=args.fill_missing,
+                    )
+                )
             recovered_ids = sorted(
                 post_id for post_id, value in final_statuses.items() if value["recovered"]
             )
@@ -2661,6 +3157,16 @@ def main() -> int:
                 summary["unavailable_count"] = len(listed_unavailable)
                 summary["unavailable_ids_sample"] = listed_unavailable[:20]
                 summary["unavailable_ids_path"] = str(unavailable_path)
+            if final_excluded_unavailable is not None:
+                summary["remaining_excluded_unavailable_count"] = final_excluded_unavailable
+            summary["unavailable_record"] = unavailable_record or {
+                "table": CONTENT_UNAVAILABLE_TABLE,
+                "source": unavailable_source(args),
+                "recorded_count": 0,
+                "inserted_count": 0,
+                "updated_count": 0,
+                "recorded_ids_sample": [],
+            }
             if throttle_stop is not None:
                 summary["throttle"] = throttle_stop
             if (
@@ -2734,6 +3240,8 @@ def main() -> int:
                 "finished_at": utc_iso(),
                 "tail_error": f"{type(exc).__name__}: {exc}",
             }
+            if unavailable_record is not None:
+                fallback["unavailable_record"] = unavailable_record
             if args.refresh_all:
                 fallback["target_results"] = build_target_results(
                     targets=targets,

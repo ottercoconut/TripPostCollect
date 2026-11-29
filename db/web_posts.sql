@@ -73,6 +73,34 @@ CREATE TABLE IF NOT EXISTS post_detail_repair_waivers (
 CREATE INDEX IF NOT EXISTS idx_post_detail_repair_waivers_reason
 ON post_detail_repair_waivers(reason, authorized_at);
 
+-- #258：平台已确认不可得（已删、仅客户端可见、准入落点不符等）的内容 ID。
+-- 修复与回填选目标时按 platform_key + platform_post_id 排除；知乎准入的 ID 可能没有 web_posts 行。
+-- evidence_json 只放不可得码的短证据，不放 URL、正文或 Cookie。
+CREATE TABLE IF NOT EXISTS content_unavailable_targets (
+    id INTEGER PRIMARY KEY,
+    platform_key TEXT NOT NULL REFERENCES source_platforms(platform_key) ON DELETE RESTRICT,
+    platform_post_id TEXT NOT NULL CHECK(length(trim(platform_post_id)) > 0),
+    web_post_id INTEGER REFERENCES web_posts(id) ON DELETE SET NULL,
+    reason_code TEXT NOT NULL CHECK(length(trim(reason_code)) > 0),
+    source TEXT NOT NULL CHECK(length(trim(source)) > 0),
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    run_id TEXT NOT NULL DEFAULT '',
+    first_confirmed_at TEXT NOT NULL,
+    last_confirmed_at TEXT NOT NULL,
+    authorized_by TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(platform_key, platform_post_id),
+    CHECK(source <> 'manual' OR length(trim(COALESCE(authorized_by, ''))) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_content_unavailable_targets_reason
+ON content_unavailable_targets(platform_key, reason_code);
+
+CREATE INDEX IF NOT EXISTS idx_content_unavailable_targets_web_post
+ON content_unavailable_targets(web_post_id)
+WHERE web_post_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS web_post_images (
     id INTEGER PRIMARY KEY,
     web_post_id INTEGER NOT NULL REFERENCES web_posts(id) ON DELETE CASCADE,
