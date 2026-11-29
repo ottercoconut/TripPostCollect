@@ -88,6 +88,10 @@
   间隔 1 秒有限重试，然后写 `candidate_skipped` 并进入已处理记忆。登录页、安全验证页，以及
   page/context 被关闭，是运行级阻断，不写 seen。登录与验证的 URL 和可见特征是待实测的假设，写在
   `detail_page.py` 的常量里。
+- 搜索点击与修复直开（准入以外，#254）在登录与安全验证判定之后先看落点：直开导航 HTTP 404，或最终地址是
+  `www.zhihu.com/404`，记 `detail_not_found`；最终地址是知乎首页记 `detail_redirect_home`。二者不读页面状态、不重开
+  （只打开 1 次），发现阶段写 `candidate_skipped`（`retryable=false`）并进入已处理记忆。点击打开的新标签没有导航
+  响应，只看最终地址；`zhuanlan.zhihu.com/404` 等其他落点仍按上一条处理。
 - 搜索阶段的运行级失败保留各自错误码。搜索响应里的 401/403（`login_required`）和 429（`rate_limited`）
   仍不重试。
 - 搜索和详情都不再走浏览器外 HTTP（#185），因此不再从 `request()` 产生 `network_unreachable`。
@@ -231,6 +235,11 @@ python scripts/repair_post_details.py \
 
 正式运行把 `--dry-run` 换成 `--confirm-default-db-repair`。续跑时可把上一轮 `unavailable_ids.json` 传给
 `--exclude-post-ids-file`，已入库的 ID 会自动排除。
+
+知乎所有修复模式（默认、`--refresh-all`、准入）都单列不可得（#254）：除上面的准入落点码外，`detail_not_found`、
+`detail_redirect_home` 也不计候选失败，列入 `unavailable_ids.json` 与 `unavailable_count`；`--refresh-all` 逐行结果为
+`unavailable`；全部不可得时不判没有进展。子进程在各模式都写 `zhihu_repair_outcomes.json`，这两个码的
+`evidence_source` 为 `zhihu_detail`。
 
 默认模式（不加上述三个开关）仍只处理非 `detail_observed` 的既有行。总控清单把既有内容 ID 与 answer/article HTTPS URL
 严格绑定，detail 结果仍必须取得 `answer_detail` 或 `article_detail` 和作者页粉丝证据；有正文图时还要完整正文图，
