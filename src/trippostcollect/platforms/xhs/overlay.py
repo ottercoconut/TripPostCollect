@@ -214,10 +214,11 @@ class XhsOverlayMixin:
         raise_for_runtime_verdict(verdict, stage="note_detail")
         if verdict.kind == "note_not_found" or not verdict.ok:
             # 笔记不存在或异常为决定性候选失败；未知业务码按本次未取到详情、可重试处理。
+            # detail 带判定类名与业务码（#257），事后可回查是哪个码。
             await self._close_note_overlay(note_id)
             final = verdict.kind == "note_not_found"
             accumulator.skip_candidate_failure(
-                note_id, failure_scope="post", detail="note_detail_unavailable",
+                note_id, failure_scope="post", detail=f"note_detail_unavailable:{verdict.failure_detail}",
                 error_code="note_not_found" if final else "detail_request_failed",
                 attempts=1, retryable=not final, **position,
             )

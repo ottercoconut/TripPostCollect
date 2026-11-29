@@ -462,12 +462,13 @@ def xhs_dependencies(config, *, repair=None):
     from trippostcollect.artifacts.evidence import _write_xhs_repair_report, write_evidence
     from trippostcollect.artifacts.image_staging import PostImageStager
     from trippostcollect.artifacts.jsonl import AsyncFileWriter, JsonlContentStore
-    from trippostcollect.db.discovery_read import existing_platform_identities
+    from trippostcollect.db.discovery_read import existing_platform_identities, xhs_retryable_failure_counts
     from trippostcollect.platforms.xhs import behavior as xhs_behavior
     from trippostcollect.platforms.xhs.behavior import wait_for_xhs_search_ready, xhs_list_area
     from trippostcollect.platforms.xhs.parser import xhs_source_asset_key
     from trippostcollect.runtime import behavior, helpers
     from trippostcollect.runtime.browser import CDPBrowserManager, CDPBrowserSettings
+    from trippostcollect.xhs.discovery import XHS_RETRYABLE_RETRY_LIMIT
 
     values = {field.name: getattr(config, field.name) for field in fields(XhsSettings)}
     values["XHS_SPECIFIED_NOTE_URL_LIST"] = tuple(values["XHS_SPECIFIED_NOTE_URL_LIST"])
@@ -479,16 +480,25 @@ def xhs_dependencies(config, *, repair=None):
     logger = logging.getLogger("TripPostCollect")
 
     def accumulator_factory():
-        # 小红书可重试的候选失败不写入跨轮 seen：下一轮全量扫描到时就地重试。
+        # 小红书可重试的候选失败不写入跨轮 seen：下一轮全量扫描到时就地重试；跨轮最多再试
+        # XHS_RETRYABLE_RETRY_LIMIT 轮，之后按不可重试写入 seen（#257）。
+        db_path = os.environ.get("TRIPPOSTCOLLECT_DB_PATH", "")
+        xhs_scope = {
+            "target_key": os.environ.get("TRIPPOSTCOLLECT_XHS_DISCOVERY_TARGET_KEY", ""),
+            "account_id": os.environ.get("TRIPPOSTCOLLECT_XHS_ACCOUNT_ID", ""),
+            "fingerprint": os.environ.get("TRIPPOSTCOLLECT_XHS_DISCOVERY_QUERY_FINGERPRINT", ""),
+        }
         accumulator = AdaptiveAccumulator.for_platform(
             "xhs",
             persist_retryable_skips=False,
+            prior_retryable_failures=xhs_retryable_failure_counts(db_path=db_path, **xhs_scope),
+            retryable_retry_limit=XHS_RETRYABLE_RETRY_LIMIT,
             existing_identities=existing_platform_identities(
                 "xhs",
-                db_path=os.environ.get("TRIPPOSTCOLLECT_DB_PATH", ""),
-                xhs_target_key=os.environ.get("TRIPPOSTCOLLECT_XHS_DISCOVERY_TARGET_KEY", ""),
-                xhs_account_id=os.environ.get("TRIPPOSTCOLLECT_XHS_ACCOUNT_ID", ""),
-                xhs_fingerprint=os.environ.get("TRIPPOSTCOLLECT_XHS_DISCOVERY_QUERY_FINGERPRINT", ""),
+                db_path=db_path,
+                xhs_target_key=xhs_scope["target_key"],
+                xhs_account_id=xhs_scope["account_id"],
+                xhs_fingerprint=xhs_scope["fingerprint"],
                 job_id=os.environ.get("TRIPPOSTCOLLECT_DISCOVERY_JOB_ID", ""),
                 fingerprint=os.environ.get("TRIPPOSTCOLLECT_DISCOVERY_QUERY_FINGERPRINT", ""),
                 resume_identities_path=os.environ.get("TRIPPOSTCOLLECT_RESUME_IDENTITIES_PATH", ""),

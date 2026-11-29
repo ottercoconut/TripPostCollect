@@ -85,8 +85,10 @@ XHS_SCHEMA_MIGRATIONS = (
     (21, "xhs_exact_lease_identity"),
     (22, "xhs_run_scoped_login_state"),
     (23, "xhs_discovery_full_scan"),
+    (26, "xhs_discovery_retryable_failures"),
 )
 # 迁移 23：小红书每轮全量扫描，checkpoint 不再保存深层前沿。
+# 迁移 26（#257）：新增可重试候选失败的跨轮计数表（建表即迁移，无数据改写）。
 XHS_RETIRED_CHECKPOINT_COLUMNS = ("resume_page", "resume_search_id")
 
 

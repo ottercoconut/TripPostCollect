@@ -15,6 +15,10 @@ from trippostcollect.scheduler.discovery import query_fingerprint
 from trippostcollect.xhs.engagement import COUNT_RULE
 from trippostcollect.xhs.search_target import target_search_fingerprint_params
 
+# #257（操作人 2026-11-29 决定）：可重试的候选失败跨轮最多再试 2 轮（共 3 次尝试）；第 3 次仍可重试失败时
+# 改按不可重试写入 seen。
+XHS_RETRYABLE_RETRY_LIMIT = 2
+
 
 def xhs_query_fingerprint(target: Mapping[str, Any]) -> str:
     """来源查询参数或候选判定规则改变，须形成新记忆：目标排序与类型（#71）和计数判定规则（#94，feed 空串经登记所用
@@ -79,6 +83,13 @@ def resolve_discovery_plan(
         """,
         (str(target["target_key"]), account_id, fingerprint),
     ).fetchone()[0]
+    retryable_failure_count = conn.execute(
+        """
+        SELECT COUNT(*) FROM xhs_discovery_retryable_failures
+        WHERE target_key=? AND account_id=? AND query_fingerprint=?
+        """,
+        (str(target["target_key"]), account_id, fingerprint),
+    ).fetchone()[0]
     return {
         "target_key": str(target["target_key"]),
         "account_id": account_id,
@@ -88,6 +99,7 @@ def resolve_discovery_plan(
         "last_status": str((checkpoint or {}).get("status") or ""),
         "last_stop_reason": str((checkpoint or {}).get("last_stop_reason") or ""),
         "seen_candidate_count": int(seen_count or 0),
+        "retryable_failure_candidate_count": int(retryable_failure_count or 0),
         "campaign_summary_path": summary_path,
         "campaign_visit_ledgers": visit_ledgers,
         "campaign_visit_ledger_count": len(visit_ledgers),
@@ -211,6 +223,66 @@ def save_seen_candidates(
     return len(identities)
 
 
+def load_retryable_failure_counts(
+    conn: sqlite3.Connection,
+    *,
+    target_key: str,
+    account_id: str,
+    query_fingerprint_value: str,
+) -> dict[str, int]:
+    """此前各轮已计的可重试失败次数；child 构造累加器时读取，判定本轮是否达到上限。"""
+    rows = conn.execute(
+        """
+        SELECT platform_post_id, failure_count
+        FROM xhs_discovery_retryable_failures
+        WHERE target_key=? AND account_id=? AND query_fingerprint=?
+        """,
+        (target_key, account_id, query_fingerprint_value),
+    ).fetchall()
+    return {str(platform_post_id): int(failure_count) for platform_post_id, failure_count in rows}
+
+
+def save_retryable_failures(
+    conn: sqlite3.Connection,
+    *,
+    target_key: str,
+    account_id: str,
+    query_fingerprint_value: str,
+    retryable_post_ids: list[str],
+    seen_post_ids: list[str],
+    run_id: str,
+) -> int:
+    """本轮可重试失败的 ID 计一次（同一 run 的批次与终态重复提交不重复计）；已写入 seen 的 ID 删除计数行。"""
+    scope = (target_key, account_id, query_fingerprint_value)
+    seen = sorted({str(value).strip() for value in seen_post_ids if str(value).strip()})
+    identities = sorted(
+        {str(value).strip() for value in retryable_post_ids if str(value).strip()} - set(seen)
+    )
+    conn.executemany(
+        """
+        INSERT INTO xhs_discovery_retryable_failures (
+            target_key, account_id, query_fingerprint, platform_post_id,
+            failure_count, first_run_id, last_run_id
+        ) VALUES (?, ?, ?, ?, 1, ?, ?)
+        ON CONFLICT(target_key, account_id, query_fingerprint, platform_post_id)
+        DO UPDATE SET
+            failure_count=failure_count + 1,
+            last_run_id=excluded.last_run_id,
+            last_failed_at=datetime('now')
+        WHERE last_run_id <> excluded.last_run_id
+        """,
+        [(*scope, identity, run_id, run_id) for identity in identities],
+    )
+    conn.executemany(
+        """
+        DELETE FROM xhs_discovery_retryable_failures
+        WHERE target_key=? AND account_id=? AND query_fingerprint=? AND platform_post_id=?
+        """,
+        [(*scope, identity) for identity in seen],
+    )
+    return len(identities)
+
+
 def commit_child_discovery(
     conn: sqlite3.Connection,
     *,
@@ -246,6 +318,9 @@ def commit_child_discovery(
     candidate_identities = event.get("candidate_identities") or []
     if not isinstance(candidate_identities, list):
         raise RuntimeError("XHS pagination candidate identities must be a list")
+    retryable_identities = event.get("retryable_candidate_identities") or []
+    if not isinstance(retryable_identities, list):
+        raise RuntimeError("XHS pagination retryable candidate identities must be a list")
     imported_completion = bool(child_summary.get("import_completion_met")) and not bool(
         import_result.get("reason")
     )
@@ -283,6 +358,15 @@ def commit_child_discovery(
         platform_post_ids=candidate_identities,
         run_id=run_id,
     )
+    retryable_failure_count = save_retryable_failures(
+        conn,
+        target_key=str(target["target_key"]),
+        account_id=account_id,
+        query_fingerprint_value=fingerprint,
+        retryable_post_ids=retryable_identities,
+        seen_post_ids=candidate_identities,
+        run_id=run_id,
+    )
     update_campaign(
         conn,
         target_key=str(target["target_key"]),
@@ -302,4 +386,6 @@ def commit_child_discovery(
         "campaign_candidate_count": campaign_candidate_count,
         "imported_completion": imported_completion,
         "seen_candidate_count": seen_candidate_count,
+        "retryable_failure_count": retryable_failure_count,
+        "retry_cap_exhausted_count": int(event.get("retry_cap_exhausted_count") or 0),
     }

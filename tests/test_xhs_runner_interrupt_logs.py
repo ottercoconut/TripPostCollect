@@ -117,7 +117,9 @@ def _discovery_snapshot(db_path: str) -> dict[str, list]:
     with sqlite3.connect(db_path) as conn:
         return {
             table: conn.execute(f"SELECT * FROM {table}").fetchall()
-            for table in ("xhs_discovery_checkpoints", "xhs_discovery_seen_candidates")
+            for table in (
+                "xhs_discovery_checkpoints", "xhs_discovery_seen_candidates", "xhs_discovery_retryable_failures",
+            )
         }
 
 

@@ -106,6 +106,29 @@ def existing_platform_identities(
     return identities
 
 
+def xhs_retryable_failure_counts(
+    *,
+    db_path: str,
+    target_key: str,
+    account_id: str,
+    fingerprint: str,
+) -> dict[str, int]:
+    """#257：小红书此前各轮已计的可重试失败次数，维度与 seen 相同。没有数据库或发现作用域（如 repair）时为空。
+
+    表由根 runner 在启动 child 前迁移；读不到即失败，不静默放开跨轮上限。
+    """
+    from trippostcollect.xhs.discovery import load_retryable_failure_counts
+
+    db_value = db_path.strip()
+    scope = (target_key.strip(), account_id.strip(), fingerprint.strip())
+    if not db_value or not all(scope):
+        return {}
+    with sqlite3.connect(Path(db_value).expanduser()) as conn:
+        return load_retryable_failure_counts(
+            conn, target_key=scope[0], account_id=scope[1], query_fingerprint_value=scope[2],
+        )
+
+
 def load_existing_formal_identities(db_path: str | Path | None) -> set[str]:
     if not db_path:
         return set()

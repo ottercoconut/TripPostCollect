@@ -135,3 +135,19 @@ CREATE TABLE IF NOT EXISTS xhs_discovery_seen_candidates (
 
 CREATE INDEX IF NOT EXISTS idx_xhs_discovery_seen_candidates_account
 ON xhs_discovery_seen_candidates(account_id, query_fingerprint, last_seen_at DESC);
+
+-- 迁移 26（#257）：可重试候选失败的跨轮计数，维度与 seen 相同。每轮至多计一次（last_run_id 去重）；
+-- 达到上限的那次失败改按不可重试写入 seen，写入 seen 的 ID 同一事务删除计数行。
+CREATE TABLE IF NOT EXISTS xhs_discovery_retryable_failures (
+    target_key TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES xhs_accounts(account_id) ON DELETE CASCADE,
+    query_fingerprint TEXT NOT NULL,
+    platform_post_id TEXT NOT NULL,
+    failure_count INTEGER NOT NULL,
+    first_run_id TEXT NOT NULL,
+    last_run_id TEXT NOT NULL,
+    first_failed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_failed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (target_key, account_id, query_fingerprint, platform_post_id),
+    CHECK (failure_count > 0)
+);

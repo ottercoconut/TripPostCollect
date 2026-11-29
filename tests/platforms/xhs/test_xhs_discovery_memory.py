@@ -590,6 +590,76 @@ async def test_deterministic_feed_failures_are_final_candidate_skips(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "detail", "retryable"),
+    [
+        ({"code": -510001, "success": False, "msg": "笔记不存在"}, "note_detail_unavailable:note_not_found:-510001", False),
+        ({"code": -9527, "success": False, "msg": "未知错误 正文 https://example.invalid/a"},
+         "note_detail_unavailable:business_error:-9527", True),
+        ({"code": "a b/<c>?d=1&e" + "x" * 40, "success": False, "msg": "x"},
+         "note_detail_unavailable:business_error:" + ("abcd1e" + "x" * 40)[:32], True),
+        ({"success": False}, "note_detail_unavailable:business_error:none", True),
+    ],
+    ids=["not_found", "unknown_code", "code_sanitized", "no_code"],
+)
+async def test_feed_failure_detail_records_the_verdict_kind_and_code_only(
+    monkeypatch, tmp_path, override, detail, retryable,
+):
+    """#257：失败 detail 带判定类名与业务码，不带消息、正文或 URL。"""
+    monkeypatch.delenv("TRIPPOSTCOLLECT_DB_PATH", raising=False)
+    crawler, _, state_path, site = prepare_crawler(monkeypatch, tmp_path, items=["broken", "fine"])
+    site.feed_overrides["broken"] = [override]
+
+    await crawler.search()
+
+    (skipped,) = events_of(state_path, "candidate_skipped")
+    assert skipped["detail"] == detail
+    assert skipped["retryable"] is retryable
+    assert "example.invalid" not in state_path.read_text(encoding="utf-8")
+
+
+def _retry_counter_db(tmp_path, counts: dict[str, int]) -> str:
+    from trippostcollect.db.bootstrap import bootstrap_connection
+    from trippostcollect.xhs.discovery import save_retryable_failures
+
+    db_path = tmp_path / "control.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        bootstrap_connection(conn, sync_content=True, sync_jobs=False)
+        conn.execute("INSERT INTO xhs_accounts(account_id) VALUES ('xhs-a01')")
+        for run in range(max(counts.values(), default=0)):
+            save_retryable_failures(
+                conn, target_key="qingdao_travel", account_id="xhs-a01", query_fingerprint_value="fp",
+                retryable_post_ids=[note_id for note_id, count in counts.items() if count > run],
+                seen_post_ids=[], run_id=f"run-{run}",
+            )
+    return str(db_path)
+
+
+@pytest.mark.asyncio
+async def test_worker_reads_prior_counts_and_persists_the_third_retryable_failure(monkeypatch, tmp_path):
+    """#257：child 按 seen 的同一作用域读出此前计数；已计 2 次的 ID 第 3 次可重试失败写入记忆，已计 1 次的仍只算本轮。"""
+    monkeypatch.setenv("TRIPPOSTCOLLECT_DB_PATH", _retry_counter_db(tmp_path, {"third": 2, "second": 1}))
+    monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_DISCOVERY_TARGET_KEY", "qingdao_travel")
+    monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_ACCOUNT_ID", "xhs-a01")
+    monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_DISCOVERY_QUERY_FINGERPRINT", "fp")
+    crawler, _, state_path, site = prepare_crawler(monkeypatch, tmp_path, items=["third", "second", "fine"])
+    site.feed_overrides["third"] = ["no_feed", "no_feed"]
+    site.feed_overrides["second"] = ["no_feed", "no_feed"]
+
+    await crawler.search()
+
+    skipped = {event["identity"]: event for event in events_of(state_path, "candidate_skipped")}
+    assert skipped["third"]["retryable"] is False and skipped["third"]["retry_cap_exhausted"] is True
+    assert skipped["third"]["retryable_failure_runs"] == 3
+    assert skipped["second"]["retryable"] is True and skipped["second"]["retryable_failure_runs"] == 2
+    stopped = last_stop(state_path)
+    assert stopped["stop_reason"] == "source_exhausted"
+    assert stopped["candidate_identities"] == ["fine", "third"]
+    assert stopped["retryable_candidate_identities"] == ["second"]
+    assert stopped["retry_cap_exhausted_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_video_feed_is_closed_and_decided_without_a_record(monkeypatch, tmp_path):
     monkeypatch.delenv("TRIPPOSTCOLLECT_DB_PATH", raising=False)
     crawler, _, state_path, site = prepare_crawler(monkeypatch, tmp_path, items=["clip"])
