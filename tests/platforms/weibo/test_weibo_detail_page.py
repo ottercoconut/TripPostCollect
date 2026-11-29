@@ -1413,6 +1413,8 @@ async def test_ok0_show_is_unavailable_at_once_without_retry(monkeypatch, tmp_pa
     assert evidence["final_page_kind"] == "detail"
     assert evidence["waited_seconds"] is not None
     assert evidence["waited_seconds"] < 2
+    # 认领到的 ok=0 回复不算未命中（mblogid 认领也一样）。
+    assert evidence["show_responses_unmatched"] == []
     assert "BODYMARKER" not in json.dumps(evidence, ensure_ascii=False)
 
 

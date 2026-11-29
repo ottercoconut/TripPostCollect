@@ -300,6 +300,7 @@ class WeiboDetailPages:
         self._nav_status: int | None = None
         self._after_seq: int | None = None
         self._waited_show: float | None = None
+        self._mblogid = ""
 
     async def open_from_search(self, candidate: Any) -> WeiboOpened:
         mid = str(getattr(candidate, "mid", "") or "")
@@ -490,6 +491,7 @@ class WeiboDetailPages:
             raise self._candidate(mid, DETAIL_CARD_MISSING)
         after_seq = self.channel.ledger.last_seq
         self._after_seq = after_seq
+        self._mblogid = str(getattr(candidate, "mblogid", "") or "")
         trigger_id = self.channel.action(
             "click_card",
             page_role="primary",
@@ -671,6 +673,7 @@ class WeiboDetailPages:
         self._after_seq = None
         self._waited_show = None
         self._opened = None
+        self._mblogid = ""
 
     def _attempt_evidence(self, mid: str) -> dict[str, Any]:
         """只读本轮已经截获的 show。不发请求，也不再等待。"""
@@ -685,7 +688,7 @@ class WeiboDetailPages:
                 if isinstance(item, CaptureFailure):
                     failures += 1
                     continue
-                if not isinstance(item, CapturedResponse) or self._show_wanted(item, mid):
+                if not isinstance(item, CapturedResponse) or self._show_wanted(item, mid, mblogid=self._mblogid):
                     continue
                 if len(unmatched) >= _UNMATCHED_LIMIT:
                     continue
