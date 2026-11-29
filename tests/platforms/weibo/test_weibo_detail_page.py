@@ -43,6 +43,8 @@ from trippostcollect.records.formal import validate_formal_record
 
 SHOW = "https://weibo.com/ajax/statuses/show?id=525&isGetLongText=true"
 SIDE = "https://weibo.com/ajax/side/cards/sideUser?id=88"
+SHOW_OTHER = "https://weibo.com/ajax/statuses/show?id=999&isGetLongText=true"
+SHOW_MBLOGID = "https://weibo.com/ajax/statuses/show?id=Abc12&isGetLongText=true"
 CREATED = "Sat Jun 14 12:00:00 +0800 2025"
 
 
@@ -807,8 +809,13 @@ def _assert_evidence_shape(evidence: dict) -> None:
             {"status": 404, "ok": 0, "id_matched": False, "body_error": ""},
         ),
         (
-            {"url": SHOW, "status": 200, "json": {"ok": 0, "text_raw": "BODYMARKER"}},
+            # ok=0 但请求 id 不是本帖：不认领，照旧等满（#251）。
+            {"url": SHOW_OTHER, "status": 200, "json": {"ok": 0, "text_raw": "BODYMARKER"}},
             {"status": 200, "ok": 0, "id_matched": False, "body_error": ""},
+        ),
+        (
+            {"url": SHOW, "status": 200, "json": {"ok": -100, "text_raw": "BODYMARKER"}},
+            {"status": 200, "ok": -100, "id_matched": False, "body_error": ""},
         ),
         (
             {"url": SHOW, "status": 200, "json": {"ok": 1, "idstr": "999", "text_raw": "BODYMARKER"}},
@@ -1381,3 +1388,53 @@ async def test_detail_dwell_is_drawn_from_two_to_three_seconds(monkeypatch, tmp_
     assert [bounds for stage, bounds, _seconds in paired if stage == "note_detail"] == [(2.0, 3.0)]
     assert [bounds for stage, bounds, _seconds in paired if stage == "search_results"] == [(1.2, 2.8)]
     assert [seconds for stage, _bounds, seconds in paired if stage == "note_detail"] == [2.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [SHOW, SHOW_MBLOGID])
+async def test_ok0_show_is_unavailable_at_once_without_retry(monkeypatch, tmp_path, url):
+    """#251：本帖的 show 返回 ok=0 时立即判不可得，不等满 15 秒，也不重开。"""
+
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    page.plan([{"url": url, "status": 200, "json": {"ok": 0, "message": "BODYMARKER"}}])
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    exc = raised.value
+    assert exc.code == detail_mod.DETAIL_SHOW_UNAVAILABLE
+    assert exc.attempts == 1
+    assert exc.retryable is False
+    assert exc.runtime_blocking is False
+    assert page.clicks == 1
+    evidence = exc.evidence
+    _assert_evidence_shape(evidence)
+    assert evidence["final_page_kind"] == "detail"
+    assert evidence["waited_seconds"] is not None
+    assert evidence["waited_seconds"] < 2
+    assert "BODYMARKER" not in json.dumps(evidence, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_navigate_ok0_show_is_unavailable_at_once(monkeypatch, tmp_path):
+    page, capture, context = _bind(monkeypatch, tmp_path)
+
+    def new_page(url="about:blank", *, page=None):
+        opened = _detail_load(FakeContext.new_page(context, url, page=page))
+        opened.nav_status = 200
+        opened.payloads = [{"url": SHOW, "status": 200, "json": {"ok": 0}}]
+        return opened
+
+    context.new_page = new_page
+    try:
+        with pytest.raises(WeiboDetailFetchError) as raised:
+            await WeiboDetailPages(capture, page).open_by_navigate("https://weibo.com/88/525")
+    finally:
+        await capture.aclose()
+    exc = raised.value
+    assert exc.code == detail_mod.DETAIL_SHOW_UNAVAILABLE
+    assert exc.attempts == 1
+    assert exc.retryable is False
+    assert exc.evidence["navigation_status"] == 200
+    assert exc.evidence["waited_seconds"] < 2
