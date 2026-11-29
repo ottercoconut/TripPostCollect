@@ -231,7 +231,7 @@ def test_repair_evidence_lists_landing_codes_unavailable_only_for_zhihu() -> Non
     assert zhihu["unavailable_candidate_ids"] == ["102"]
     other = post_repair_pagination_evidence(
         [{"platform_post_id": "102"}],
-        platform="weibo",
+        platform="douyin",
         successful_identities=set(),
         target_outcomes=[outcome],
     )

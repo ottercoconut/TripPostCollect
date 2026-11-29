@@ -43,12 +43,13 @@ _FILL_OBSERVATION_KINDS = frozenset({"observed", "unavailable", "candidate_faile
 
 
 def repair_unavailable_codes(platform: str) -> frozenset[str]:
-    """修复入口记为不可得、不计候选失败的错误码。知乎落点码（#254）只对知乎生效。"""
+    """修复入口记为不可得、不计候选失败的错误码，按平台分开（码名不带平台前缀，如 detail_not_found）。"""
 
-    codes = ADMIT_UNAVAILABLE_CODES | FILL_UNAVAILABLE_CODES | WEIBO_UNAVAILABLE_CODES
-    if platform == "zhihu":
-        codes = codes | ZHIHU_LANDING_UNAVAILABLE_CODES
-    return codes
+    return {
+        "douyin": FILL_UNAVAILABLE_CODES,
+        "weibo": WEIBO_UNAVAILABLE_CODES,
+        "zhihu": ADMIT_UNAVAILABLE_CODES | ZHIHU_LANDING_UNAVAILABLE_CODES,
+    }.get(platform, frozenset())
 
 
 # #211：这些作者字段必须来自本次 sideUser，修复回退不得从旧行带回。
