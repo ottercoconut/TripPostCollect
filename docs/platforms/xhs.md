@@ -1001,6 +1001,18 @@ child 最长等待 60 秒确认；没有确认即以 `xhs_batch_checkpoint_ack_t
 `xhs_discovery_seen_candidates`：运行级失败一律不写；候选失败只有 `retryable=false` 的写入，
 `retryable=true` 的只算本轮已决定，下一轮全量扫描到时就地重试。
 
+可重试 ID 跨轮最多再试 2 轮（#257，操作人 2026-11-29 决定）：
+- 计数表 `xhs_discovery_retryable_failures`（控制面迁移 27），维度与 seen 相同（`target_key + account_id +
+  query_fingerprint` + 笔记 ID）。只在本轮没有运行级失败、来源耗尽的终态提交里给本轮可重试 ID 各计一次；批次提交、
+  以运行级失败结束的轮次、操作人中断、`sqlite_import_failed`、`--no-import`、dry-run 都不计。
+- 此前已计 2 次的 ID 第 3 次仍是可重试失败时，失败项带 `retry_cap_exhausted=true`（`retryable` 仍为 true），本轮不再
+  点开；只有终态提交确认本轮没有运行级失败时才写入 seen 并删除计数行，否则计数不变、下一轮照常再试。作者页可重试
+  失败同样受此上限。
+- ID 写入 seen（成功、不可重试或达到上限）后，计数行在同一事务删除。
+- 事件与摘要键：`retryable_candidate_identities`、`retry_cap_exhausted_identities`、`retry_cap_exhausted_count`、
+  `retry_cap_exhausted_persisted_count`、`retryable_failure_count`、`retryable_failures_counted`、
+  `retryable_failure_runs`；dry-run 计划给出 `retryable_failure_candidate_count`。
+
 | 场景 | `stop_detail` / `error_code` | 级别 | 进入 seen |
 |---|---|---|---|
 | 首页未渲染、搜索未出结果、点选“图文”未生效（含筛选入口缺失）、面板收不起、关键词不符、“图文”已选中但还有别的筛选（各含一次受控恢复） | `xhs_navigation_recovery_failed:explore_not_rendered` / `:search_not_rendered` / `:target_filter_not_applied` / `:filter_panel_not_closed` / `:search_keyword_mismatch` / `:target_filter_preselected` | 运行级 | 否 |
@@ -1018,7 +1030,7 @@ child 最长等待 60 秒确认；没有确认即以 `xhs_batch_checkpoint_ack_t
 | 认领到的期望图片响应为 401/403/429 | `image_auth_required` / `image_rate_limited` | 运行级 | 否 |
 | 搜索项或 feed 为视频 | 决定（`consider(valid=False)`，账本 `decision` 行） | 决定 | 是 |
 | feed 两次都未截获（含非网络类请求失败） | `note_detail_not_observed`，`attempts=2` | 候选，可重试 | 否 |
-| feed 未知业务码 | `detail_request_failed` | 候选，可重试 | 否 |
+| feed 未知业务码 | `detail_request_failed`，`detail` 为 `note_detail_unavailable:<判定类>:<业务码>`（#257，只留码） | 候选，可重试（跨轮上限 2 轮） | 否 |
 | feed -510000/-510001 | `note_not_found` | 候选，不可重试 | 是 |
 | feed 内 ID 不符或形状不合格（`note_card_problems`） | `note_id_mismatch` / `detail_parse_failed` | 候选，不可重试 | 是 |
 | 作者补全失败 | `creator_profile_unavailable`，`detail=creator_profile_failed:<原因>`（见“作者补全”） | 候选，按原因 | 按原因 |
@@ -1039,7 +1051,7 @@ child 最长等待 60 秒确认；没有确认即以 `xhs_batch_checkpoint_ack_t
 | 短时网络中断 | 同一 Chrome/Context/Page 内暂停并退避；恢复后继续原操作，等待上限固定 600 秒 |
 | `network_recovery_timeout` | 运行级失败并保留最后安全 checkpoint；不得启动第二个浏览器 |
 | page/context/browser 关闭或 CDP 断开 | 终端浏览器失败；记录非计划关闭证据，不得轮内重启 |
-| 详情、作者或正文图候选级失败 | 核对 `candidate_skipped` 和 manifest；整帖不入库，只有 `retryable=false` 的 ID 写账号 seen（`retryable=true` 的下一轮重试），继续候选 |
+| 详情、作者或正文图候选级失败 | 核对 `candidate_skipped` 和 manifest；整帖不入库，只有 `retryable=false` 的 ID 写账号 seen（`retryable=true` 的下一轮重试，跨轮最多 2 轮，见上），继续候选 |
 | 登录、频控、安全限制、封禁 | 运行级失败；不写候选 seen，下一轮全量重滚 |
 | 完整 `300011` 且已精确释放租约 | 可显式用 `--retry-on-300011` 每 30 分钟同账号续跑；其他阻断不自动重试 |
 | manifest 身份、哈希或路径错误 | 停止晋升和 checkpoint，修复代码/产物后重跑 |

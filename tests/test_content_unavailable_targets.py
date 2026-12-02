@@ -134,7 +134,8 @@ def test_bootstrap_creates_table_and_registers_migration_26(tmp_path: Path) -> N
         "authorized_by",
     } <= columns
     assert [row[0] for row in migrations] == ["content_unavailable_targets"]
-    assert max_version == 26
+    # 内容与小红书控制面共用 schema_migrations；后续迁移（如 #257 的 27）只会更大。
+    assert max_version >= 26
 
 
 def test_constraints_unique_manual_authorizer_and_set_null(tmp_path: Path) -> None:

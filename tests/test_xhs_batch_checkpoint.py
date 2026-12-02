@@ -645,3 +645,31 @@ def test_repeated_commit_after_ack_failure_keeps_seen_unique_without_exactly_onc
     assert _audit_commits(s) == 2
     with sqlite3.connect(s.db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM xhs_discovery_seen_candidates").fetchone()[0] == 1
+
+
+def _retry_rows(s: SimpleNamespace) -> list[tuple]:
+    with sqlite3.connect(s.db) as conn:
+        return conn.execute(
+            "SELECT platform_post_id, failure_count, last_run_id FROM xhs_discovery_retryable_failures"
+        ).fetchall()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_batch_commit_writes_seen_but_never_counts_retryable_ids(
+    scenario: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    """#257：批次提交发生在本轮结局确定之前，只写 seen、不给可重试 ID 计次；收到中断信号后连 seen 也不提交。"""
+    s = scenario
+    event = {**s.event, "retryable_candidate_identities": ["retry-note"], "retry_cap_exhausted_count": 0}
+    s.state["events"] = [{"type": "adaptive_batch_completed", "details": event}]
+    s.state_path.write_text(json.dumps(s.state))
+    monkeypatch.setattr(batch, "ACK_TIMEOUT_SECONDS", 0)
+    with pytest.raises(RuntimeError, match="ack_timeout"):
+        batch.publish_batch(event, s.env)
+    if interrupted:
+        s.guard.signal_received = signal.SIGTERM
+    s.committer()
+
+    assert _retry_rows(s) == []
+    assert saved(s)["checkpoint_found"] is not interrupted
+    assert saved(s)["retryable_failure_candidate_count"] == 0

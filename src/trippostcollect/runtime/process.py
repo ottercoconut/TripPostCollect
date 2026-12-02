@@ -1362,6 +1362,11 @@ PAGINATION_EVENT_FIELDS = (
     # 门禁平台的来源耗尽停止事件引用目标会话末页的搜索访问（访问门禁 G2 据此回读账本）。
     "source_visit_id",
     "candidate_identities",
+    # #257：小红书本轮未进记忆的可重试 ID（根 runner 据此跨轮计次）与达到上限的 ID 及个数（终态确认本轮没有
+    # 运行级失败后才写 seen）。其他平台没有。
+    "retryable_candidate_identities",
+    "retry_cap_exhausted_identities",
+    "retry_cap_exhausted_count",
     "skipped_candidate_count",
     "skipped_candidate_failures",
     # 正式链跳过原因计数（视频、无记录、结构性跳过、图片失败）。没有跳过时事件不带此键。

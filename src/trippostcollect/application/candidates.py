@@ -41,6 +41,12 @@ class AdaptiveAccumulator:
     # 为 False 时，可重试的候选失败只算本轮已决定，不进入跨轮记忆，下一轮全量扫描时就地重试。
     persist_retryable_skips: bool = True
     run_only_skipped_identities: set[str] = field(default_factory=set)
+    # #257：persist_retryable_skips=False 时的跨轮上限。prior_retryable_failures 为此前各轮已计的可重试失败
+    # 次数；已计次数达到 retryable_retry_limit 的 ID 本轮再次可重试失败时记为达到上限：本轮只算已决定，
+    # 不进 candidate_identities（批次提交不写 seen），由根 runner 在终态确认本轮没有运行级失败后写入 seen。
+    prior_retryable_failures: dict[str, int] = field(default_factory=dict)
+    retryable_retry_limit: int | None = None
+    retry_cap_exhausted_identities: set[str] = field(default_factory=set)
     # 来源耗尽停止事件指向的访问账本行（仅受访问门禁约束的平台提供）。
     last_source_visit_id: str | None = None
     # 微博搜索页结束标记附带的分页原文、最大页和是否停在平台 50 页上限。
@@ -60,6 +66,8 @@ class AdaptiveAccumulator:
         *,
         existing_identities: set[str],
         persist_retryable_skips: bool = True,
+        prior_retryable_failures: dict[str, int] | None = None,
+        retryable_retry_limit: int | None = None,
     ) -> "AdaptiveAccumulator":
         return cls(
             platform=platform,
@@ -68,6 +76,8 @@ class AdaptiveAccumulator:
             ),
             existing_identities=existing_identities,
             persist_retryable_skips=persist_retryable_skips,
+            prior_retryable_failures=dict(prior_retryable_failures or {}),
+            retryable_retry_limit=retryable_retry_limit,
         )
 
     @property
@@ -87,6 +97,7 @@ class AdaptiveAccumulator:
                 or identity in self.seen_candidate_identities
                 or identity in self.skipped_candidate_identities
                 or identity in self.run_only_skipped_identities
+                or identity in self.retry_cap_exhausted_identities
             )
         )
 
@@ -145,8 +156,16 @@ class AdaptiveAccumulator:
             if retryable is None
             else bool(retryable)
         )
-        self.skipped_candidate_failures.append(failure)
         if identity and failure["retryable"] and not self.persist_retryable_skips:
+            prior = int(self.prior_retryable_failures.get(identity, 0))
+            failure["retryable_failure_runs"] = prior + 1
+            failure["retry_cap_exhausted"] = bool(
+                self.retryable_retry_limit is not None and prior >= self.retryable_retry_limit
+            )
+        self.skipped_candidate_failures.append(failure)
+        if failure.get("retry_cap_exhausted"):
+            self.retry_cap_exhausted_identities.add(identity)
+        elif identity and failure["retryable"] and not self.persist_retryable_skips:
             self.run_only_skipped_identities.add(identity)
         elif identity:
             self.skipped_candidate_identities.add(identity)
@@ -252,6 +271,7 @@ class AdaptiveAccumulator:
             "discovery_phase": discovery_phase,
             "candidate_identities": sorted(self.seen_candidate_identities),
         }
+        details.update(self._retryable_fields())
         details.update(self._time_window_fields())
         self.event_sink("adaptive_batch_completed", details)
         if self.stop_reason:
@@ -363,12 +383,23 @@ class AdaptiveAccumulator:
         if self.skipped_reason_counts:
             result["skipped_reason_counts"] = dict(self.skipped_reason_counts)
         result["candidate_identities"] = sorted(self.seen_candidate_identities)
+        result.update(self._retryable_fields())
         if self.last_source_visit_id:
             result["source_visit_id"] = self.last_source_visit_id
         if self.page_audit:
             result.update(self.page_audit)
         result.update(self._time_window_fields())
         return result
+
+    def _retryable_fields(self) -> dict[str, Any]:
+        """#257：交给根 runner 的可重试 ID（计次）与达到上限的 ID（终态确认后写 seen）。通用平台不带这些键。"""
+        if self.persist_retryable_skips:
+            return {}
+        return {
+            "retryable_candidate_identities": sorted(self.run_only_skipped_identities),
+            "retry_cap_exhausted_identities": sorted(self.retry_cap_exhausted_identities),
+            "retry_cap_exhausted_count": len(self.retry_cap_exhausted_identities),
+        }
 
     def _time_window_fields(self) -> dict[str, Any]:
         if self.time_window is None:

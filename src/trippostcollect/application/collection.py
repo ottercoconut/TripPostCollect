@@ -181,6 +181,9 @@ SKIPPED_CANDIDATE_EVENT_FIELDS = (
     "detail",
     "error_code",
     "retryable",
+    # #257：小红书可重试失败的跨轮计次（含本轮）与是否达到上限（终态确认后写 seen）。其他失败没有这两个键。
+    "retryable_failure_runs",
+    "retry_cap_exhausted",
     "attempts",
     "source_index",
     "source_page",

@@ -10,13 +10,17 @@ from pathlib import Path
 
 import pytest
 
+from trippostcollect.application.candidates import AdaptiveAccumulator
 from trippostcollect.db.bootstrap import bootstrap_connection
+from trippostcollect.db.discovery_read import xhs_retryable_failure_counts
 from trippostcollect.scheduler.discovery import query_fingerprint
 from trippostcollect.xhs import discovery as xhs_discovery
 from trippostcollect.xhs.config import load_pool_config, load_target
 from trippostcollect.xhs.discovery import (
+    XHS_RETRYABLE_RETRY_LIMIT,
     commit_child_discovery,
     load_checkpoint,
+    load_retryable_failure_counts,
     resolve_discovery_plan,
     save_checkpoint,
     save_seen_candidates,
@@ -474,3 +478,222 @@ def test_incomplete_last_page_does_not_mark_source_exhausted(tmp_path: Path) -> 
     assert checkpoint is not None
     assert checkpoint["status"] == "active"
     assert checkpoint["source_has_more"] is None
+
+
+def _retry_rows(conn: sqlite3.Connection) -> dict[str, tuple[int, str, str]]:
+    return {
+        row[0]: (row[1], row[2], row[3])
+        for row in conn.execute(
+            "SELECT platform_post_id, failure_count, first_run_id, last_run_id FROM xhs_discovery_retryable_failures"
+        ).fetchall()
+    }
+
+
+def _seen(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT platform_post_id FROM xhs_discovery_seen_candidates")}
+
+
+def _commit_event(
+    conn, tmp_path: Path, run_id: str, event: dict, *, account_id: str = "xhs-a01", count: bool = True,
+) -> dict:
+    """默认是没有运行级失败、完整来源耗尽的终态提交。"""
+    plan = resolve_discovery_plan(conn, target=target(), account_id=account_id)
+    child_path = tmp_path / f"{run_id}-summary.json"
+    child_path.write_text("{}", encoding="utf-8")
+    result = commit_child_discovery(
+        conn,
+        target=target(),
+        account_id=account_id,
+        run_id=run_id,
+        discovery_plan=plan,
+        child_summary_path=child_path,
+        child_summary={
+            "pagination_evidence": {"stop_event": {
+                "source_has_more": False, "batch_complete": True, "discovery_phase": "full_scan",
+                "stop_reason": "source_exhausted", **event,
+            }},
+            "formal_validation": {"candidate_count": 1},
+            "import_result": {"skipped": True, "reason": "source_not_exhausted"},
+            "import_completion_met": False,
+        },
+        count_retryable_failures=count,
+    )
+    conn.commit()
+    return result
+
+
+def _run_round(
+    conn, tmp_path: Path, run_id: str, *, retryable: dict[str, bool], runtime_failed: bool = False,
+) -> dict:
+    """一轮 child：按根 runner 交给 child 的同一数据库读出此前计数，逐个候选失败，再由根提交停止事件。"""
+    fingerprint = xhs_query_fingerprint(target())
+    accumulator = AdaptiveAccumulator.for_platform(
+        "xhs", existing_identities=_seen(conn), persist_retryable_skips=False,
+        prior_retryable_failures=load_retryable_failure_counts(
+            conn, target_key="qingdao_travel", account_id="xhs-a01", query_fingerprint_value=fingerprint,
+        ),
+        retryable_retry_limit=XHS_RETRYABLE_RETRY_LIMIT,
+    )
+    for identity, is_retryable in retryable.items():
+        if accumulator.is_known(identity):
+            continue
+        accumulator.skip_candidate_failure(
+            identity, failure_scope="post", detail="note_detail_unavailable:business_error:-1",
+            error_code="detail_request_failed", attempts=1, retryable=is_retryable, discovery_phase="full_scan",
+        )
+    if runtime_failed:
+        accumulator.mark_runtime_failed("platform_security_limit_300011", discovery_phase="full_scan")
+    else:
+        accumulator.mark_source_exhausted("has_more_false", source_has_more=False, discovery_phase="full_scan")
+    _commit_event(conn, tmp_path, run_id, accumulator.summary(), count=not runtime_failed)
+    return accumulator.summary()
+
+
+def test_retryable_id_is_retried_twice_across_runs_then_persisted_as_processed(tmp_path: Path) -> None:
+    """#257：首次失败后最多再试 2 轮（共 3 次）；第 3 次仍可重试失败即写入 seen，计数行同一事务删除。"""
+    conn = prepare_connection(tmp_path / "retry-cap.sqlite")
+
+    first = _run_round(conn, tmp_path, "run-1", retryable={"flaky": True})
+    assert first["retryable_candidate_identities"] == ["flaky"] and "flaky" not in _seen(conn)
+    assert _retry_rows(conn) == {"flaky": (1, "run-1", "run-1")}
+
+    second = _run_round(conn, tmp_path, "run-2", retryable={"flaky": True})
+    assert second["retry_cap_exhausted_count"] == 0 and "flaky" not in _seen(conn)
+    assert _retry_rows(conn) == {"flaky": (2, "run-1", "run-2")}
+    assert resolve_discovery_plan(conn, target=target(), account_id="xhs-a01")[
+        "retryable_failure_candidate_count"] == 1
+
+    third = _run_round(conn, tmp_path, "run-3", retryable={"flaky": True})
+    (failure,) = third["skipped_candidate_failures"]
+    assert failure["retry_cap_exhausted"] is True and failure["retryable_failure_runs"] == 3
+    assert third["retry_cap_exhausted_identities"] == ["flaky"] and third["candidate_identities"] == []
+    assert "flaky" in _seen(conn)
+    assert _retry_rows(conn) == {}
+
+    fourth = _run_round(conn, tmp_path, "run-4", retryable={"flaky": True})
+    assert fourth["skipped_candidate_failures"] == []  # 已在 seen，全量扫描直接滑过，不再访问
+
+
+def test_repeated_commits_of_one_run_count_once_and_success_clears_the_counter(tmp_path: Path) -> None:
+    """同一 run 的终态提交重复执行（如确认失败后重试）只计一次；之后入库或决定的 ID 删除计数行。"""
+    conn = prepare_connection(tmp_path / "retry-once.sqlite")
+    event = {"candidate_identities": [], "retryable_candidate_identities": ["a", "b"]}
+
+    first = _commit_event(conn, tmp_path, "run-1", event)
+    _commit_event(conn, tmp_path, "run-1", event)
+    assert first["retryable_failure_count"] == 2 and first["retry_cap_exhausted_count"] == 0
+    assert _retry_rows(conn) == {"a": (1, "run-1", "run-1"), "b": (1, "run-1", "run-1")}
+
+    result = _commit_event(conn, tmp_path, "run-2", {
+        "candidate_identities": ["a"], "retryable_candidate_identities": ["b"],
+    })
+    assert result["retryable_failure_count"] == 1
+    assert _retry_rows(conn) == {"b": (2, "run-1", "run-2")}
+    assert _seen(conn) == {"a"}
+
+
+def test_retry_counter_is_scoped_like_seen(tmp_path: Path) -> None:
+    conn = prepare_connection(tmp_path / "retry-scope.sqlite")
+    _commit_event(conn, tmp_path, "run-1", {"candidate_identities": [], "retryable_candidate_identities": ["a"]})
+    fingerprint = xhs_query_fingerprint(target())
+
+    assert load_retryable_failure_counts(
+        conn, target_key="qingdao_travel", account_id="xhs-a01", query_fingerprint_value=fingerprint,
+    ) == {"a": 1}
+    assert load_retryable_failure_counts(
+        conn, target_key="qingdao_travel", account_id="xhs-a02", query_fingerprint_value=fingerprint,
+    ) == {}
+    assert load_retryable_failure_counts(
+        conn, target_key="qingdao_travel", account_id="xhs-a01", query_fingerprint_value="other",
+    ) == {}
+    conn.close()
+    db_path = str(tmp_path / "retry-scope.sqlite")
+    assert xhs_retryable_failure_counts(
+        db_path=db_path, target_key="qingdao_travel", account_id="xhs-a01", fingerprint=fingerprint,
+    ) == {"a": 1}
+    # 没有发现作用域（如历史详情修复）时不读计数。
+    assert xhs_retryable_failure_counts(
+        db_path=db_path, target_key="", account_id="xhs-a01", fingerprint=fingerprint,
+    ) == {}
+
+
+def test_sqlite_import_failure_does_not_count_retryable_failures(tmp_path: Path) -> None:
+    conn = prepare_connection(tmp_path / "retry-import-failure.sqlite")
+    plan = resolve_discovery_plan(conn, target=target(), account_id="xhs-a01")
+
+    result = commit_child_discovery(
+        conn, target=target(), account_id="xhs-a01", run_id="run-1", discovery_plan=plan,
+        child_summary_path=tmp_path / "missing.json",
+        child_summary={
+            "pagination_evidence": {"stop_event": {"retryable_candidate_identities": ["a"]}},
+            "import_result": {"reason": "sqlite_import_failed"},
+        },
+    )
+
+    assert result == {"skipped": True, "reason": "sqlite_import_failed"}
+    assert _retry_rows(conn) == {}
+
+
+@pytest.mark.parametrize(
+    ("stop_event", "count"),
+    [
+        ({"stop_reason": "runtime_failed", "source_has_more": True, "batch_complete": False}, True),
+        ({"stop_reason": "continue", "source_has_more": True, "batch_complete": True}, True),
+        ({}, False),
+    ],
+    ids=["runtime_failed_stop", "batch_boundary", "runner_classified_runtime_failure"],
+)
+def test_runs_ending_in_runtime_failure_count_nothing_but_still_write_seen(
+    tmp_path: Path, stop_event: dict, count: bool,
+) -> None:
+    """#257（协调者 2026-11-29）：以运行级失败结束的轮次整轮不计（会话恶化时的可重试失败可能是假象）；
+    批次提交在结局确定前，也不计；seen 照常写入，已有计数行照常因写入 seen 删除。"""
+    conn = prepare_connection(tmp_path / "retry-runtime-failed.sqlite")
+    _commit_event(conn, tmp_path, "run-1", {"candidate_identities": [], "retryable_candidate_identities": ["a", "b"]})
+
+    result = _commit_event(
+        conn, tmp_path, "run-2",
+        {"candidate_identities": ["decided", "b"], "retryable_candidate_identities": ["a", "new"], **stop_event},
+        count=count,
+    )
+
+    assert result["retryable_failures_counted"] is False and result["retryable_failure_count"] == 0
+    assert _retry_rows(conn) == {"a": (1, "run-1", "run-1")}
+    assert _seen(conn) == {"decided", "b"}
+
+
+def test_cap_reached_in_a_run_that_ends_in_runtime_failure_is_not_persisted_and_retried_next_run(
+    tmp_path: Path,
+) -> None:
+    """#257（协调者 2026-11-29）：第 3 次失败发生在以运行级失败结束的轮次，不写 seen、计数不变；下一轮照常再试，
+    该轮正常结束时才写入 seen。"""
+    conn = prepare_connection(tmp_path / "retry-cap-runtime-failed.sqlite")
+    _run_round(conn, tmp_path, "run-1", retryable={"flaky": True})
+    _run_round(conn, tmp_path, "run-2", retryable={"flaky": True})
+
+    failed = _run_round(conn, tmp_path, "run-3", retryable={"flaky": True}, runtime_failed=True)
+    assert failed["retry_cap_exhausted_identities"] == ["flaky"]
+    assert "flaky" not in _seen(conn)
+    assert _retry_rows(conn) == {"flaky": (2, "run-1", "run-2")}
+
+    again = _run_round(conn, tmp_path, "run-4", retryable={"flaky": True})
+    assert [item["identity"] for item in again["skipped_candidate_failures"]] == ["flaky"]
+    assert "flaky" in _seen(conn)
+    assert _retry_rows(conn) == {}
+
+
+def test_cap_exhausted_ids_are_written_only_by_a_confirmed_terminal_commit(tmp_path: Path) -> None:
+    conn = prepare_connection(tmp_path / "retry-cap-confirmed.sqlite")
+    event = {"candidate_identities": ["ok"], "retry_cap_exhausted_identities": ["capped"],
+             "retry_cap_exhausted_count": 1}
+
+    unconfirmed = _commit_event(conn, tmp_path, "run-1", event, count=False)
+    assert unconfirmed["retry_cap_exhausted_persisted_count"] == 0 and _seen(conn) == {"ok"}
+    batch_boundary = _commit_event(conn, tmp_path, "run-1", {**event, "stop_reason": "continue",
+                                                             "source_has_more": True})
+    assert batch_boundary["retry_cap_exhausted_persisted_count"] == 0 and _seen(conn) == {"ok"}
+
+    confirmed = _commit_event(conn, tmp_path, "run-1", event)
+    assert confirmed["retry_cap_exhausted_persisted_count"] == 1
+    assert confirmed["seen_candidate_count"] == 2
+    assert _seen(conn) == {"ok", "capped"}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -92,6 +93,13 @@ class XhsApiVerdict:
     @property
     def detail(self) -> str:
         return f"business_error:{self.code or 'unknown'}" if self.kind == "business_error" else self.kind
+
+    @property
+    def failure_detail(self) -> str:
+        """写进候选失败 detail 的判定类名与业务码（#257）。业务码只留数字、字母、`_`、`-`、`.`，至多 32 个字符；
+        不含消息、正文或 URL。"""
+        code = re.sub(r"[^0-9A-Za-z_.-]", "", self.code)[:32]
+        return f"{self.kind}:{code or 'none'}"
 
 
 def _payload(captured: CapturedResponse) -> dict[str, Any] | None:

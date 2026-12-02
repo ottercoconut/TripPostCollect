@@ -116,3 +116,46 @@ def test_old_fingerprint_memory_is_kept_but_not_reused_by_the_full_scan_target(t
     assert xhs_query_fingerprint(TARGET) != OLD_FINGERPRINT
     fingerprints = {row[0] for row in conn.execute("SELECT query_fingerprint FROM xhs_discovery_checkpoints")}
     assert fingerprints == {OLD_FINGERPRINT}
+
+
+def test_migration_27_adds_the_retry_counter_table_and_keeps_existing_memory(tmp_path):
+    """#257 迁移 27：已有库（无计数表、未登记 27）补建计数表并登记；checkpoint 与 seen 原样保留；可重复执行。"""
+    path = tmp_path / "control.sqlite"
+    _pre_migration_database(path)
+    conn = _open_control_db(path)
+    ensure_xhs_control_schema(conn)
+    conn.execute("DROP TABLE xhs_discovery_retryable_failures")
+    conn.execute("DELETE FROM schema_migrations WHERE version = 27")
+    conn.commit()
+    seen_before = conn.execute("SELECT * FROM xhs_discovery_seen_candidates").fetchall()
+
+    ensure_xhs_control_schema(conn)
+    ensure_xhs_control_schema(conn)
+
+    assert conn.execute("SELECT name FROM schema_migrations WHERE version = 27").fetchall() == [
+        ("xhs_discovery_retryable_failures",)
+    ]
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(xhs_discovery_retryable_failures)")]
+    assert columns == [
+        "target_key", "account_id", "query_fingerprint", "platform_post_id", "failure_count",
+        "first_run_id", "last_run_id", "first_failed_at", "last_failed_at",
+    ]
+    assert conn.execute("SELECT * FROM xhs_discovery_seen_candidates").fetchall() == seen_before
+    conn.execute(
+        "INSERT INTO xhs_discovery_retryable_failures(target_key, account_id, query_fingerprint, platform_post_id, "
+        "failure_count, first_run_id, last_run_id) VALUES ('qingdao_trip', 'account-a', 'fp', 'note-2', 1, 'r', 'r')"
+    )
+    foreign = conn.execute("PRAGMA foreign_key_list(xhs_discovery_retryable_failures)").fetchall()
+    assert [(row[2], row[3], row[6]) for row in foreign] == [("xhs_accounts", "account_id", "CASCADE")]
+    conn.execute("DELETE FROM xhs_accounts WHERE account_id = 'account-a'")
+    assert conn.execute("SELECT COUNT(*) FROM xhs_discovery_retryable_failures").fetchone() == (0,)
+
+
+def test_new_database_records_27(tmp_path):
+    conn = _open_control_db(tmp_path / "fresh.sqlite")
+    ensure_xhs_control_schema(conn)
+
+    assert 27 in _versions(conn)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='xhs_discovery_retryable_failures'"
+    ).fetchone() == (1,)

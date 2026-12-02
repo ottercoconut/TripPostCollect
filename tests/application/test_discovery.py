@@ -17,6 +17,8 @@ import json
 import sqlite3
 import sys
 
+import pytest
+
 from trippostcollect.application.candidates import AdaptiveAccumulator
 from trippostcollect.application.events import append_worker_execution_event
 from trippostcollect.application.worker_inputs import worker_config
@@ -264,6 +266,22 @@ def test_xhs_persisted_seen_candidate_is_loaded_before_detail(monkeypatch, tmp_p
             "INSERT INTO xhs_discovery_seen_candidates VALUES (?, ?, ?, ?)",
             ("qingdao_travel", "xhs-a01", "fingerprint", "seen-invalid-note"),
         )
+        # #257：根 runner 启动 child 前已迁移出跨轮计数表；child 按 seen 的同一作用域读出此前计数。
+        conn.execute(
+            """
+            CREATE TABLE xhs_discovery_retryable_failures (
+                target_key TEXT,
+                account_id TEXT,
+                query_fingerprint TEXT,
+                platform_post_id TEXT,
+                failure_count INTEGER
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO xhs_discovery_retryable_failures VALUES (?, ?, ?, ?, ?)",
+            ("qingdao_travel", "xhs-a01", "fingerprint", "flaky-note", 2),
+        )
     monkeypatch.setenv("TRIPPOSTCOLLECT_DB_PATH", str(db_path))
     monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_DISCOVERY_TARGET_KEY", "qingdao_travel")
     monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_ACCOUNT_ID", "xhs-a01")
@@ -275,6 +293,25 @@ def test_xhs_persisted_seen_candidate_is_loaded_before_detail(monkeypatch, tmp_p
     accumulator = from_environment("xhs")
 
     assert accumulator.is_known("seen-invalid-note") is True
+    assert accumulator.prior_retryable_failures == {"flaky-note": 2}
+    assert accumulator.retryable_retry_limit == 2
+    assert accumulator.is_known("flaky-note") is False
+
+
+def test_xhs_child_fails_closed_when_the_retry_counter_table_is_missing(monkeypatch, tmp_path) -> None:
+    """#257：读不到计数表不静默放开跨轮上限。"""
+    db_path = tmp_path / "xhs-unmigrated.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE web_posts (platform_key TEXT, platform_post_id TEXT, canonical_url TEXT)"
+        )
+    monkeypatch.setenv("TRIPPOSTCOLLECT_DB_PATH", str(db_path))
+    monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_DISCOVERY_TARGET_KEY", "qingdao_travel")
+    monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_ACCOUNT_ID", "xhs-a01")
+    monkeypatch.setenv("TRIPPOSTCOLLECT_XHS_DISCOVERY_QUERY_FINGERPRINT", "fingerprint")
+
+    with pytest.raises(sqlite3.OperationalError, match="xhs_discovery_retryable_failures"):
+        from_environment("xhs")
 
 
 def test_common_operator_exclusion_is_loaded_before_detail(monkeypatch, tmp_path) -> None:
