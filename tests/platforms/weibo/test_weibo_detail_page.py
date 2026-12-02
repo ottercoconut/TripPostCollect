@@ -1639,3 +1639,152 @@ async def test_side_user_error_fails_fast(monkeypatch, tmp_path):
         await capture.aclose()
     assert raised.value.code == "author_profile_missing"
     assert max(waits) < 2
+
+
+def _openable_cards(page: SearchPage) -> None:
+    """两张卡片都能点开。纯视频若被送进详情，账本上会留下 click_card。"""
+
+    def locator(selector: str) -> Locator:
+        item = Locator(page, selector)
+
+        async def count():
+            if "div.from a" in selector and "[mid=" in selector:
+                return 1
+            return 0
+
+        async def get_attribute(name: str):
+            if name != "href":
+                return None
+            if 'mid="526"' in selector:
+                return "//weibo.com/89/Vid01"
+            return "//weibo.com/88/Abc12"
+
+        async def click(timeout=None):
+            page.clicks += 1
+            detail = page.context.new_page(page.detail_url)
+            detail.payloads = list(page.payloads_for(page.clicks))
+            page.opened = detail
+
+        item.count = count
+        item.get_attribute = get_attribute
+        item.click = click
+        item.nth = lambda index: item
+        return item
+
+    page.locator = locator
+
+
+@pytest.mark.asyncio
+async def test_video_card_does_not_open_detail_while_image_card_does(monkeypatch, tmp_path):
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    page.dom = {
+        "cards": [
+            {"mid": "525", "uid": "88", "mblogid": "Abc12"},
+            {"mid": "526", "uid": "89", "mblogid": "Vid01", "video_only": True},
+        ],
+        "has_pager": False,
+        "current_text": "",
+        "page_info": "",
+        "next_disabled": None,
+        "max_page": None,
+        "no_results": False,
+    }
+    _openable_cards(page)
+    page.plan([
+        {"url": SHOW, "json": show_body()},
+        {"url": SIDE, "json": side_body()},
+    ])
+    crawler = make_crawler(settings(
+        CRAWLER_MAX_SLEEP_SEC=0,
+        ENABLE_GET_MEIDAS=False,
+        SAVE_DATA_PATH=str(tmp_path),
+    ))
+    crawler.context_page = page
+    crawler._capture = capture
+    crawler._opened_keyword = "青岛旅游"
+    pages = WeiboDetailPages(capture, page)
+    opened_mids: list[str] = []
+    real_open = pages.open_from_search
+
+    async def open_from_search(candidate):
+        opened_mids.append(candidate.mid)
+        return await real_open(candidate)
+
+    pages.open_from_search = open_from_search
+    crawler.detail_pages = pages
+    try:
+        await crawler.search()
+    finally:
+        await capture.aclose()
+
+    assert opened_mids == ["525"]
+    assert page.clicks == 1
+    stopped = _events(tmp_path, "adaptive_search_stopped")[-1]
+    assert stopped["stop_reason"] == "source_exhausted"
+    assert stopped["stop_detail"] == "single_page"
+    assert stopped["batch_complete"] is True
+    assert stopped["valid_new_count"] == 1
+    assert stopped["candidate_identities"] == ["525", "526"]
+    assert stopped["skipped_reason_counts"] == {"video_card": 1}
+    assert _events(tmp_path, "candidate_skipped") == []
+    rows = _visits(tmp_path)
+    visits = [item for item in rows if item.get("kind") == "visit"]
+    assert [item.get("subject_id") for item in visits if item.get("stage") == "note_detail"] == ["525"]
+    assert [item.get("subject_id") for item in visits if item.get("stage") == "creator_profile"] == ["88"]
+    click_targets = [
+        item.get("target", {}).get("note_id")
+        for item in rows
+        if item.get("kind") == "action" and item.get("action") == "click_card"
+    ]
+    assert click_targets == ["525"]
+    search_items = [
+        item.get("items") for item in visits if item.get("stage") == "search_results"
+    ]
+    assert search_items[-1] == [{"id": "525"}, {"id": "526"}]
+
+
+@pytest.mark.asyncio
+async def test_repair_does_not_read_search_card_video_flag(monkeypatch, tmp_path):
+    page, capture, _context = _bind(monkeypatch, tmp_path)
+    page.dom["cards"] = [{
+        "mid": "525", "uid": "88", "mblogid": "Abc12", "video_only": True,
+    }]
+    script_reads: list[str] = []
+    original_evaluate = page.evaluate
+
+    async def evaluate(script, arg=None):
+        if "feed_list_item" in script:
+            script_reads.append("search_cards")
+        return await original_evaluate(script, arg)
+
+    page.evaluate = evaluate
+    crawler = make_crawler(settings(
+        CRAWLER_TYPE="detail",
+        SAVE_DATA_PATH=str(tmp_path),
+        ENABLE_GET_MEIDAS=False,
+        WEIBO_SPECIFIED_ID_LIST=("https://weibo.com/88/525",),
+    ))
+    crawler.context_page = page
+    crawler._capture = capture
+    crawler.detail_pages = WeiboDetailPages(capture, page)
+    navigated: list[str] = []
+
+    async def open_by_navigate(url: str):
+        navigated.append(url)
+        return WeiboOpened(record=_countable_record("525", images=True))
+
+    stored: list[str] = []
+
+    async def update_weibo_note(record):
+        stored.append(record["note_id"])
+
+    crawler.detail_pages.open_by_navigate = open_by_navigate
+    crawler.update_weibo_note = update_weibo_note
+    try:
+        await crawler.repair_specified()
+    finally:
+        await capture.aclose()
+    assert navigated == ["https://weibo.com/88/525"]
+    assert stored == ["525"]
+    assert script_reads == []
+    assert crawler._repair_outcomes == []

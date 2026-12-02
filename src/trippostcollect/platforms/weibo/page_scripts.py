@@ -11,6 +11,36 @@ from typing import Any
 
 DOM_SCRIPTS: dict[str, str] = {
     "weibo.search_cards": """() => {
+  function classHas(node, name) {
+    const value = String((node && node.className) || "");
+    return (" " + value + " ").indexOf(" " + name + " ") !== -1;
+  }
+  function insideComment(node) {
+    let current = node;
+    while (current) {
+      if (classHas(current, "card-comment")) return true;
+      current = current.parentElement || null;
+    }
+    return false;
+  }
+  // 纯视频：不是转发、自身媒体区有视频标记、且没有图片列表。读不到或异常为 false。
+  function cardVideoOnly(card) {
+    try {
+      if (!card || typeof card.querySelector !== "function") return false;
+      if (card.querySelector(".card-comment")) return false;
+      if (card.querySelector('.media-piclist, [node-type="fl_pic_list"]')) return false;
+      const markers = card.querySelectorAll(
+        '.media-video-a, .WB_video_h5, [node-type="fl_h5_video"], video'
+      );
+      if (!markers || typeof markers.length !== "number" || markers.length === 0) return false;
+      for (const node of markers) {
+        if (!insideComment(node)) return true;
+      }
+      return false;
+    } catch (_error) {
+      return false;
+    }
+  }
   const cards = [];
   const nodes = document.querySelectorAll('div.card-wrap[action-type="feed_list_item"][mid]');
   for (const card of nodes) {
@@ -27,7 +57,7 @@ DOM_SCRIPTS: dict[str, str] = {
         break;
       }
     }
-    cards.push({ mid: mid, uid: uid, mblogid: mblogid });
+    cards.push({ mid: mid, uid: uid, mblogid: mblogid, video_only: cardVideoOnly(card) });
   }
   const pager = document.querySelector("div.m-page2");
   let currentText = "";

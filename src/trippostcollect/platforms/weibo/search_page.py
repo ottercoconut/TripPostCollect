@@ -106,6 +106,7 @@ class WeiboSearchCandidate:
     mid: str
     uid: str
     mblogid: str
+    video_only: bool = False
 
     @property
     def note_url(self) -> str:
@@ -215,6 +216,12 @@ def _pure_mid(value: Any) -> str:
     raise WeiboSearchPageInvalid()
 
 
+def _video_only_flag(value: Any) -> bool:
+    """只有布尔真才在搜索页跳过。缺字段、非布尔或脚本异常值都点开。"""
+
+    return value is True
+
+
 def classify_search_page(raw: Any, *, page_number: int) -> WeiboSearchSnapshot:
     """按文档判定继续、三种来源耗尽，或 ``search_page_invalid``。
 
@@ -251,7 +258,12 @@ def classify_search_page(raw: Any, *, page_number: int) -> WeiboSearchSnapshot:
         mblogid = str(item.get("mblogid") or "")
         if _ID_RE.fullmatch(uid) is None or _ID_RE.fullmatch(mblogid) is None:
             raise WeiboSearchPageInvalid()
-        cards.append(WeiboSearchCandidate(mid=mid, uid=uid, mblogid=mblogid))
+        cards.append(WeiboSearchCandidate(
+            mid=mid,
+            uid=uid,
+            mblogid=mblogid,
+            video_only=_video_only_flag(item.get("video_only")),
+        ))
 
     has_pager = bool(raw.get("has_pager"))
     current = _optional_int(raw.get("current_text"))

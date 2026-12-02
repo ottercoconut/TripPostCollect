@@ -112,6 +112,191 @@ def run_scripts(body_text: str = "", **extra) -> dict:
     return json.loads(completed.stdout)
 
 
+# 假 DOM 上执行已登记的搜索卡片脚本。不启动浏览器、不访问网络。
+CARD_NODE_RUNNER = r"""
+const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
+function build(spec, parent) {
+  const el = {
+    nodeType: 1,
+    tagName: String(spec.tag || "div").toUpperCase(),
+    className: spec.class || "",
+    attrs: spec.attrs || {},
+    parentElement: parent,
+    children: [],
+    textContent: spec.text || "",
+  };
+  el.getAttribute = (key) => (
+    Object.prototype.hasOwnProperty.call(el.attrs, key) ? el.attrs[key] : null
+  );
+  el.hasAttribute = (key) => Object.prototype.hasOwnProperty.call(el.attrs, key);
+  el.children = (spec.children || []).map((child) => build(child, el));
+  const queryAllFn = (sel) => queryAll(el, sel);
+  el.querySelector = (sel) => queryAllFn(sel)[0] || null;
+  el.querySelectorAll = (sel) => queryAllFn(sel);
+  if (spec.throwQuery) {
+    el.querySelector = () => { throw new Error("probe"); };
+    el.querySelectorAll = (sel) => {
+      if (sel === "div.from a") return queryAllFn(sel);
+      throw new Error("probe");
+    };
+  }
+  return el;
+}
+function descendants(root) {
+  const out = [];
+  const visit = (node) => {
+    for (const child of node.children || []) {
+      out.push(child);
+      visit(child);
+    }
+  };
+  visit(root);
+  return out;
+}
+function splitGroups(selector) {
+  const groups = [];
+  let current = "";
+  let quote = "";
+  for (const ch of selector) {
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ",") {
+      if (current.trim()) groups.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) groups.push(current.trim());
+  return groups;
+}
+function parseCompound(source) {
+  const spec = { tag: "", classes: [], attrs: [] };
+  const text = source.trim();
+  let index = 0;
+  if (/^[A-Za-z]/.test(text)) {
+    const tag = /^[A-Za-z][\w-]*/.exec(text);
+    spec.tag = tag[0].toUpperCase();
+    index = tag[0].length;
+  }
+  while (index < text.length) {
+    if (text[index] === ".") {
+      const found = /^\.([_A-Za-z][\w-]*)/.exec(text.slice(index));
+      if (!found) return null;
+      spec.classes.push(found[1]);
+      index += found[0].length;
+      continue;
+    }
+    if (text[index] === "[") {
+      const found = /^\[([^\]=~\s]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]+)))?\]/.exec(text.slice(index));
+      if (!found) return null;
+      const value = found[2] != null ? found[2] : found[3] != null ? found[3] : found[4];
+      spec.attrs.push({
+        name: found[1],
+        value: value == null ? null : value,
+        present: value == null,
+      });
+      index += found[0].length;
+      continue;
+    }
+    return null;
+  }
+  return spec;
+}
+function matches(el, spec) {
+  if (spec.tag && el.tagName !== spec.tag) return false;
+  const classes = String(el.className || "").split(/\s+/).filter(Boolean);
+  if (!spec.classes.every((name) => classes.includes(name))) return false;
+  for (const attr of spec.attrs) {
+    if (!Object.prototype.hasOwnProperty.call(el.attrs, attr.name)) return false;
+    if (!attr.present && String(el.attrs[attr.name]) !== String(attr.value)) return false;
+  }
+  return true;
+}
+function queryAll(root, selector) {
+  const found = [];
+  const seen = new Set();
+  for (const group of splitGroups(selector)) {
+    const compounds = group.split(/\s+/).filter(Boolean).map(parseCompound);
+    if (compounds.some((item) => item == null)) continue;
+    const walk = (nodes, depth) => {
+      for (const node of nodes) {
+        if (!matches(node, compounds[depth])) continue;
+        if (depth === compounds.length - 1) {
+          if (!seen.has(node)) {
+            seen.add(node);
+            found.push(node);
+          }
+        } else {
+          walk(descendants(node), depth + 1);
+        }
+      }
+    };
+    walk(descendants(root), 0);
+  }
+  return found;
+}
+const body = build({ tag: "body", children: input.cards || [] }, null);
+body.innerText = "";
+global.document = {
+  body,
+  querySelectorAll: (sel) => queryAll(body, sel),
+  querySelector: (sel) => queryAll(body, sel)[0] || null,
+};
+const search = eval("(" + input.script + ")")();
+process.stdout.write(JSON.stringify(search));
+"""
+
+
+def run_card_dom(cards: list) -> dict:
+    node, _cli = compute_driver_executable()
+    completed = subprocess.run(
+        [str(node), "-e", CARD_NODE_RUNNER],
+        input=json.dumps({"script": DOM_SCRIPTS["weibo.search_cards"], "cards": cards}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={},
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def dom_node(tag="div", class_name="", attrs=None, children=None, *, throw_query=False):
+    spec: dict = {"tag": tag, "children": list(children or [])}
+    if class_name:
+        spec["class"] = class_name
+    if attrs:
+        spec["attrs"] = attrs
+    if throw_query:
+        spec["throwQuery"] = True
+    return spec
+
+
+def feed_card(mid: str, children: list, *, throw_query=False) -> dict:
+    return dom_node(
+        "div",
+        "card-wrap",
+        {"mid": mid, "action-type": "feed_list_item"},
+        [
+            dom_node("div", "from", children=[
+                dom_node("a", attrs={"href": f"//weibo.com/88/{mid}"}),
+            ]),
+            *children,
+        ],
+        throw_query=throw_query,
+    )
+
+
 def test_page_scripts_read_uid_flag_cards_and_pager():
     result = run_scripts()
 
@@ -124,7 +309,9 @@ def test_page_scripts_read_uid_flag_cards_and_pager():
     ]
     assert result["ua"] == "SyntheticAgent/1"
     assert result["bottom"] is False
-    assert result["search"]["cards"] == [{"mid": "525", "uid": "88", "mblogid": "Abc12"}]
+    assert result["search"]["cards"] == [
+        {"mid": "525", "uid": "88", "mblogid": "Abc12", "video_only": False},
+    ]
     assert result["search"]["current_text"] == "2"
     assert result["search"]["page_info"] == "共50页/500条"
     assert result["search"]["next_disabled"] is True
@@ -737,3 +924,102 @@ def test_first_page_without_zero_result_text_is_invalid():
             dom_page([], no_results=False, has_pager=False, next_disabled=None, current="", info="", max_page=None),
             page_number=1,
         )
+
+
+def test_search_card_script_video_only_on_fake_dom():
+    # #227：非转发、自身有视频标记、且没有图片列表，才是纯视频。三种可见标记再加 fl_h5_video 各测一张。
+    cards = [
+        feed_card("101", [dom_node("div", "media media-video-a")]),
+        feed_card("102", [dom_node("div", "WB_video_h5")]),
+        feed_card("103", [dom_node("video")]),
+        feed_card("104", [dom_node("div", attrs={"node-type": "fl_h5_video"})]),
+        feed_card("105", [dom_node("div", "media-piclist")]),
+        feed_card("106", [dom_node("ul", attrs={"node-type": "fl_pic_list"})]),
+        feed_card("107", [
+            dom_node("div", "media-video-a"),
+            dom_node("div", "media-piclist"),
+        ]),
+        feed_card("108", [dom_node(
+            "div", "card-comment", children=[dom_node("div", "WB_video_h5")],
+        )]),
+        feed_card("109", [
+            dom_node("video"),
+            dom_node("div", "card-comment"),
+        ]),
+        feed_card("110", []),
+    ]
+    result = run_card_dom(cards)
+    parsed = result["cards"]
+    assert [item["mid"] for item in parsed] == [str(mid) for mid in range(101, 111)]
+    assert [item["video_only"] for item in parsed] == [
+        True, True, True, True, False, False, False, False, False, False,
+    ]
+    for item in parsed:
+        assert set(item) == {"mid", "uid", "mblogid", "video_only"}
+        assert item["uid"] == "88"
+        assert item["mblogid"] == item["mid"]
+
+
+def test_search_card_script_video_probe_error_stays_false():
+    result = run_card_dom([
+        feed_card("201", [dom_node("div", "media-video-a")], throw_query=True),
+    ])
+    card_row = result["cards"][0]
+    assert card_row["mid"] == "201"
+    assert card_row["uid"] == "88"
+    assert card_row["video_only"] is False
+    assert set(card_row) == {"mid", "uid", "mblogid", "video_only"}
+
+
+def test_classify_accepts_only_strict_true_video_only():
+    page = dom_page(
+        [
+            card("11"),
+            {**card("12"), "video_only": True},
+            {**card("13"), "video_only": "true"},
+            {**card("14"), "video_only": 1},
+            {**card("15"), "video_only": None},
+        ],
+        has_pager=False,
+        next_disabled=None,
+        max_page=None,
+        info="",
+        current="",
+    )
+    snapshot = classify_search_page(page, page_number=1)
+    assert [item.video_only for item in snapshot.cards] == [False, True, False, False, False]
+    assert snapshot.stop_detail == "single_page"
+
+
+@pytest.mark.asyncio
+async def test_video_only_card_is_seen_without_opening_or_counting_valid(monkeypatch, tmp_path):
+    state = dom_page(
+        [
+            card("11"),
+            {**card("12", mblogid="Vid12"), "video_only": True},
+            {**card("13"), "video_only": "true"},
+            {**card("14"), "video_only": 1},
+        ],
+        has_pager=False,
+        next_disabled=None,
+        max_page=None,
+        info="",
+        current="",
+    )
+    _crawler, _page, state_path, opened = await search(monkeypatch, tmp_path, [state])
+    assert opened == ["11", "13", "14"]
+    stopped = events_of(state_path, "adaptive_search_stopped")[-1]
+    assert stopped["stop_reason"] == "source_exhausted"
+    assert stopped["stop_detail"] == "single_page"
+    assert stopped["batch_complete"] is True
+    assert stopped["valid_new_count"] == 0
+    assert stopped["candidate_identities"] == ["12"]
+    assert stopped["skipped_reason_counts"] == {"video_card": 1, "no_record": 3}
+    assert events_of(state_path, "candidate_skipped") == []
+    visits = [line for line in ledger_lines(tmp_path) if line.get("kind") == "visit"]
+    assert [line["stage"] for line in visits if line.get("stage") in {"note_detail", "creator_profile"}] == []
+    search_visits = [line for line in visits if line.get("stage") == "search_results"]
+    assert search_visits[-1]["items"] == [
+        {"id": "11"}, {"id": "12"}, {"id": "13"}, {"id": "14"},
+    ]
+    assert "video_only" not in json.dumps(search_visits[-1]["items"])
