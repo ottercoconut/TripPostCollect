@@ -57,7 +57,9 @@
   打开，仍读页面状态。
 - 没有 `/people/{token}` 或 `/org/{token}` 作者主页链接，或作者页状态里没有该用户，是候选级失败（`author_link_missing` /
   `author_profile_missing`），按 3 次、间隔 1 秒重试后写 `candidate_skipped` 并进入已处理记忆。作者页落到
-  登录或安全验证，沿用详情页的同一组 URL 与可见特征，是运行级阻断。
+  登录或安全验证，沿用详情页的同一组 URL 与可见特征，是运行级阻断。可见文字（“安全验证”“人机验证”
+  “请完成验证”“拖动滑块”“密码登录”）只认 `.ContentItem` 之外、不超过 40 字的短文本块（#253），回答正文里的
+  同样字句不判阻断；`.signFlowModal` 与 URL 判定不变。
 - 匿名作者（#256）：详情页状态里作者 token 为空，或 token 不合法且作者 `id` 为 `0`/`anonymous`、昵称为“匿名用户”，
   记 `author_anonymous`，不重开详情，写 `candidate_skipped` 并进入已处理记忆；修复与准入链同样只打开一次。它是作者字段
   无法满足，不是内容不可得，不写入 `content_unavailable_targets`。token 合法但页面上找不到作者链接，仍按

@@ -21,6 +21,10 @@
 - 页面落到安全验证（验证码、滑块、“安全验证”一类可见特征）是 `captcha_detected`；可见“访问频繁”
   “操作过于频繁”一类提示是 `rate_limited`。这两组 URL 与可见特征写在平台代码的常量里。截至 #211 侦察
   尚未实际遇到，属于待实测的假设。
+- 可见文字只认用户内容之外、不超过 40 字的短文本块（#253，`runtime/visible_text.py`）：搜索卡片
+  `div.card-wrap`、详情 `article` / `.wbpro-feed-content`、右栏热搜与推荐（`.rightSide`、`.wbpro-side-copy`、
+  `.wbpro-side-panel`）和评论列表 `.wbpro-list` 里的文字都不参与，正文里的“不要透露验证码”之类不再判阻断。
+  URL 判定不变。详情页容器来自 2026-12-02 两条详情的只读侦察（两条都没有评论，`.wbpro-list` 未实测）。
 
 ## 搜索
 
