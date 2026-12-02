@@ -248,3 +248,19 @@ def test_user_content_selectors_are_plain_css():
     # Playwright 专有的 :visible 等伪类在 closest() 里会抛错，整组选择器就失效。
     for selector in visible_text.ALL_USER_CONTENT_SELECTORS:
         assert ":visible" not in selector and "text=" not in selector and "xpath=" not in selector
+
+
+def test_weibo_detail_body_and_side_titles_are_user_content() -> None:
+    """#253：微博详情正文（article / .wbpro-feed-content）与右栏热搜标题里的短句不参与阻断判定。"""
+    from trippostcollect.runtime.visible_text import WEIBO_USER_CONTENT_SELECTORS
+
+    user_content = ", ".join(WEIBO_USER_CONTENT_SELECTORS)
+    body = [
+        {"tag": "article", "matches": ["article"], "children": [
+            {"tag": "div", "matches": [".wbpro-feed-content"], "children": ["不要透露验证码"]},
+        ]},
+        {"tag": "div", "matches": [".rightSide", ".wbpro-side-copy"], "children": ["警方：请稍后再试别转账"]},
+        {"tag": "div", "children": ["请输入验证码"]},
+    ]
+    blocks = run_script(body, user_content=user_content)
+    assert eligible_texts(blocks) == ["请输入验证码"]

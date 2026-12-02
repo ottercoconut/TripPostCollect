@@ -29,7 +29,19 @@ BLOCKING_TEXT_MAX_BLOCKS = 4000
 
 # 各平台代码里已有的用户内容选择器（不新增未经取证的选择器）。
 # 微博：搜索卡片 ``div.card-wrap``（search_cards 脚本与详情点击链接的祖先）。
-WEIBO_USER_CONTENT_SELECTORS = ("div.card-wrap",)
+# 详情页（2026-12-02 只读侦察两条 weibo.com/{uid}/{mid}）：正文在 ``article`` 里的
+# ``.wbpro-feed-content``（含转发原文）；右栏热搜与推荐在 ``.rightSide`` / ``.wbpro-side-copy``、
+# ``.wbpro-side-panel``，都是第三方短标题。评论列表样本里没有出现（两条都无评论），
+# ``.wbpro-list`` 是新版评论列表类名，未在样本中实测。
+WEIBO_USER_CONTENT_SELECTORS = (
+    "div.card-wrap",
+    "article",
+    ".wbpro-feed-content",
+    ".rightSide",
+    ".wbpro-side-copy",
+    ".wbpro-side-panel",
+    ".wbpro-list",
+)
 # 抖音：搜索卡片与作品链接（parser.DOUYIN_RESULT_LINK_SELECTOR、detail_page.CARD_SELECTOR），
 # 以及浮层里的当前作品（detail_page 的 feed-active-video）。
 DOUYIN_USER_CONTENT_SELECTORS = (
