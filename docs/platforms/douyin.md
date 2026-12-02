@@ -184,6 +184,8 @@ checkpoint 仍写入本轮最后的 page、offset、search ID 与停止原因供
   - 互动计数取 `statistics` 下的点赞、评论、收藏和分享数。
   - 内容记录不写 `cover_url`、`video_download_url`、`music_download_url`。
 - 去重键为 `aweme_id`。
+- 搜索卡片 `author` 缺 `sec_uid` 或 `uid` 时，在点击卡片之前判候选失败 `author_identity_missing`（#256）：不打开浮层、
+  不停留、不重试，写 `candidate_skipped` 并进入已处理记忆。
 - 详情候选级失败按 3 次、间隔 1 秒有限重试，然后写 `candidate_skipped` 并进入已处理记忆。候选级失败包括：
   - 找不到卡片；
   - 点击后 8 秒内 `modal_id` 不等于候选，或没有当前播放项；
@@ -251,11 +253,18 @@ checkpoint 仍写入本轮最后的 page、offset、search ID 与停止原因供
   - 新标签没打开，或 URL 中的 `sec_uid` 与卡片不一致；
   - 15 秒内截获不到匹配的资料响应（`author_profile_missing`）。
 
+  资料错误答复不重试（#256）：点击作者后截获的资料响应属于目标作者（先看响应 `user`，没有 `sec_uid` 时看请求参数
+  `sec_user_id`，都看不出是谁时取点击后第一条），且业务 `status_code` 非 0、又不属于下面的运行级情形时，立即记
+  `author_profile_error`，不等 15 秒、不重开；候选失败证据只有 `status_code` 与 `status_msg_present`。同一轮连续 3 个
+  候选都是这种错误（中间没有成功资料）时，第 3 个按运行级 `author_profile_error_repeated` 停轮，防止限流或风控以
+  未知业务码出现时被逐条写进已处理记忆。补缺链的资料等待本批未改。
+
   以下是运行级阻断，不写 seen：
   - 资料响应为 401（`login_required`）；
   - 403（`blocked_or_forbidden`）。被拦截时响应往往不是 JSON，看不到 `ArgusSecurityPlugin` 一类标记，
     所以资料响应只要是 403 就停止；
   - 429（`rate_limited`）；
+  - 资料响应带 `verify_check`（`captcha_detected`，发现链与补缺链一致，#256）；
   - 作者页落到登录、验证码或频控。
 - worker 判定有效与导入门禁一致：没有 `creator_profile` 粉丝、正文证据或正文图的候选不算有效，也不下载
   正文图。

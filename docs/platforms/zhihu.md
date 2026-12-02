@@ -58,6 +58,10 @@
 - 没有 `/people/{token}` 或 `/org/{token}` 作者主页链接，或作者页状态里没有该用户，是候选级失败（`author_link_missing` /
   `author_profile_missing`），按 3 次、间隔 1 秒重试后写 `candidate_skipped` 并进入已处理记忆。作者页落到
   登录或安全验证，沿用详情页的同一组 URL 与可见特征，是运行级阻断。
+- 匿名作者（#256）：详情页状态里作者 token 为空，或 token 不合法且作者 `id` 为 `0`/`anonymous`、昵称为“匿名用户”，
+  记 `author_anonymous`，不重开详情，写 `candidate_skipped` 并进入已处理记忆；修复与准入链同样只打开一次。它是作者字段
+  无法满足，不是内容不可得，不写入 `content_unavailable_targets`。token 合法但页面上找不到作者链接，仍按
+  `author_link_missing` 重试。
 - 详情只有在页面状态能解析出目标 entity 且正文非空时，才写 `content_detail_status=detail_observed`，
   来源为 `answer_detail` 或 `article_detail`。历史记录仍可能是 `search_content`。已观察且来源属于受信任
   详情来源的回答/文章允许零张正文图（#191）；有图时全部权威正文图仍须下载并校验。详情未观察仍是
