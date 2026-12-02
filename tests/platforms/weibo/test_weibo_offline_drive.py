@@ -31,6 +31,7 @@ def test_dependency_direction():
                         "trippostcollect.runtime.visit_ledger",
                         "trippostcollect.runtime.human_flow",
                         "trippostcollect.runtime.image_concurrency",
+                        "trippostcollect.runtime.visible_text",
                     }, (path, module)
                 if module.startswith("trippostcollect.platforms."):
                     assert module.startswith("trippostcollect.platforms.weibo")

@@ -41,6 +41,7 @@ from trippostcollect.platforms.weibo.models import (
 from trippostcollect.platforms.weibo.parser import CREATED_AT_UNPARSEABLE
 from trippostcollect.platforms.weibo.search_page import WeiboPageCapture, WeiboSearchCandidate
 from trippostcollect.records.formal import validate_formal_record
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_SCRIPT
 
 
 SHOW = "https://weibo.com/ajax/statuses/show?id=525&isGetLongText=true"
@@ -222,9 +223,13 @@ def _detail_load(page: FakePage):
 
 
 class Context(FakeContext):
+    # 详情标签的短文本块快照（runtime.visible_text 脚本的返回值）。
+    detail_text_blocks: list[dict] = []
+
     def new_page(self, url: str = "about:blank", *, page: FakePage | None = None) -> FakePage:
         opened = super().new_page(url, page=page)
         opened.url = url
+        opened.state[SHORT_TEXT_BLOCKS_SCRIPT] = list(self.detail_text_blocks)
         return _detail_load(opened)
 
 
@@ -364,6 +369,46 @@ async def test_detail_tab_login_or_verify_is_runtime(monkeypatch, tmp_path, url,
     assert exc_info.value.runtime_blocking is True
     assert exc_info.value.code == code
     assert page.clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_detail_tab_short_verify_prompt_is_runtime(monkeypatch, tmp_path):
+    page, capture, context = _bind(monkeypatch, tmp_path)
+    context.detail_text_blocks = [{"text": "请完成安全验证", "user_content": False}]
+    page.plan([{"url": SHOW, "json": show_body()}])
+    try:
+        with pytest.raises(WeiboDetailFetchError) as exc_info:
+            await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    assert exc_info.value.runtime_blocking is True
+    assert exc_info.value.code == "captcha_detected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "周末去青岛栈桥，游客访问频繁，排队很久。景区广播一直提醒：任何人索要短信验证码都是诈骗，请勿透露。",
+        "需要验证码",
+    ],
+)
+async def test_detail_body_mentioning_verification_code_is_not_runtime(monkeypatch, tmp_path, text):
+    # #253：详情正文里的“验证码”“访问频繁”不判阻断。长段落靠长度；卡片内的短独立段落靠 user_content。
+    page, capture, context = _bind(monkeypatch, tmp_path)
+    context.detail_text_blocks = [
+        {
+            "text": text,
+            "user_content": text == "需要验证码",
+        },
+    ]
+    page.plan([{"url": SHOW, "json": show_body()}, {"url": SIDE, "json": side_body()}])
+    try:
+        opened = await WeiboDetailPages(capture, page).open_from_search(_candidate())
+    finally:
+        await capture.aclose()
+    assert opened.record is not None
+    assert opened.record["note_id"] == "525"
 
 
 @pytest.mark.asyncio

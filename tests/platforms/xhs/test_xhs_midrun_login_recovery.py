@@ -15,6 +15,8 @@ from trippostcollect.platforms.xhs.manual_wait import (
     XHSManualWaitBudget,
     XHSManualWaitBudgetExhausted,
 )
+from trippostcollect.runtime import behavior as runtime_behavior
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 from trippostcollect.runtime.visit_ledger import load_ledger
 
 from .support import XiaoHongShuCrawler, make_capture
@@ -145,6 +147,56 @@ async def test_actual_checkpoint_classifier_keeps_observed_sms_modal_manual(
     state = await crawler._popup_checkpoint_state(page)
 
     assert visible_text.casefold() in state["manual_markers"]
+
+
+class _HiddenLocator:
+    @property
+    def first(self) -> "_HiddenLocator":
+        return self
+
+    async def is_visible(self, timeout: int) -> bool:
+        return False
+
+
+class _BlocksPage:
+    url = "https://www.xiaohongshu.com/search_result?keyword=青岛"
+    frames: list = []
+
+    def __init__(self, blocks: list[dict]) -> None:
+        self.blocks = blocks
+
+    def is_closed(self) -> bool:
+        return False
+
+    def locator(self, selector: str) -> _HiddenLocator:
+        return _HiddenLocator()
+
+    async def evaluate(self, script: str, arg=None):
+        if SHORT_TEXT_BLOCKS_MARKER in script:
+            return list(self.blocks)
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("blocks", "manual", "terminal"),
+    [
+        # #253：结果卡片标题里的“二维码”“验证码”“账号异常”不算人工检查点，也不是终态。
+        ([{"text": "二维码登录不上？验证码收不到", "user_content": True},
+          {"text": "账号异常申诉", "user_content": True}], [], ""),
+        # 卡片之外的短提示照常认。
+        ([{"text": "扫码登录", "user_content": False}], ["扫码登录"], ""),
+        ([{"text": "账号异常", "user_content": False}], [], "xhs_account_exception"),
+    ],
+)
+async def test_popup_checkpoint_ignores_card_titles(monkeypatch, blocks, manual, terminal) -> None:
+    crawler = XiaoHongShuCrawler()
+    monkeypatch.setattr(xhs_session, "inspect_visible_page_state", runtime_behavior.visible_page_state)
+
+    state = await crawler._popup_checkpoint_state(_BlocksPage(blocks))
+
+    assert state["manual_markers"] == manual
+    assert state["terminal"] == terminal
 
 
 @pytest.mark.asyncio

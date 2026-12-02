@@ -737,6 +737,7 @@ def test_dependency_direction():
         "trippostcollect.runtime.cookies", "trippostcollect.runtime.helpers", "trippostcollect.runtime.image_retry",
         "trippostcollect.runtime.image_concurrency",
         "trippostcollect.runtime.page_capture", "trippostcollect.runtime.visit_ledger",         "trippostcollect.runtime.human_flow", "trippostcollect.runtime.human_pointer",
+        "trippostcollect.runtime.visible_text",
     }
     allowed_names = {
         "convert_cookies", "convert_str_cookie_to_dict", "extract_text_from_html", "normalize_image_url",
@@ -745,6 +746,7 @@ def test_dependency_direction():
         "CaptureFailure", "CaptureRule", "CapturedResponse", "PageCaptureChannel",
         "VisitLedger", "content_visits_path", "human_scroll", "load_behavior_profile",
         "ElementNotInView", "pointer_for",
+        "ZHIHU_USER_CONTENT_SELECTORS", "phrase_hits", "short_text_blocks",
     }
     for path in (ROOT / "src/trippostcollect/platforms/zhihu").glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):

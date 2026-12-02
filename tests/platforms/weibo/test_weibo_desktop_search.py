@@ -21,9 +21,11 @@ from trippostcollect.platforms.weibo.search_page import (
     HOME_URL,
     WeiboPageCapture,
     WeiboSearchPageInvalid,
+    blocking_code_for_page,
     classify_search_page,
     search_url,
 )
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 
 
 NEXT = "div.m-page2 a.next"
@@ -246,6 +248,8 @@ class Page:
         self.gotos: list[str] = []
         self.uid = {"exists": True, "truthy": True}
         self.context = None
+        # 短文本块快照（runtime.visible_text 脚本的返回值）。
+        self.text_blocks: list[dict] = []
 
     def on(self, event: str, callback) -> None:
         return None
@@ -257,6 +261,9 @@ class Page:
         return Navigation()
 
     async def evaluate(self, script: str, arg=None):
+        if SHORT_TEXT_BLOCKS_MARKER in script:
+            assert "div.card-wrap" in arg["userContent"]
+            return list(self.text_blocks)
         if "feed_list_item" in script:
             return self.states[self.index]
         if "$CONFIG" in script:
@@ -430,13 +437,13 @@ async def test_logged_out_passport_or_visitor_does_not_search(monkeypatch, tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selector,code",
-    [("text=安全验证", "captcha_detected"), ("text=访问频繁", "rate_limited")],
+    "text,code",
+    [("请完成安全验证", "captcha_detected"), ("访问频繁，请稍后再试", "rate_limited")],
 )
-async def test_visible_verification_or_rate_limit_stops_before_search(monkeypatch, tmp_path, selector, code):
+async def test_visible_verification_or_rate_limit_stops_before_search(monkeypatch, tmp_path, text, code):
     state_path = bind_state(monkeypatch, tmp_path)
     page = Page([dom_page([])])
-    page.visible[selector] = True
+    page.text_blocks = [{"text": text, "user_content": False}]
     context = Context(page)
     crawler = make_crawler(settings())
     crawler.context_page = page
@@ -450,6 +457,57 @@ async def test_visible_verification_or_rate_limit_stops_before_search(monkeypatc
     assert page.gotos == [HOME_URL]
     stopped = events_of(state_path, "adaptive_search_stopped")
     assert stopped[-1]["stop_detail"] == code
+
+
+class _BlockPage:
+    def __init__(self, blocks: list[dict], url: str = "https://s.weibo.com/weibo?q=x&nodup=1") -> None:
+        self.blocks = blocks
+        self.url = url
+
+    async def evaluate(self, script: str, arg=None):
+        assert SHORT_TEXT_BLOCKS_MARKER in script
+        return list(self.blocks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        # 防诈提醒类短正文落在搜索卡片里，包括单独一行。
+        [{"text": "不要透露验证码", "user_content": True}],
+        [{"text": "需要验证码", "user_content": True}],
+        [{"text": "景区访问频繁排队", "user_content": True}],
+        # 卡片之外的长段落：超过短块阈值。
+        [{"text": "提醒大家：任何人向你索要验证码都是诈骗，" * 3, "user_content": False}],
+    ],
+)
+async def test_card_or_long_text_with_keywords_is_not_blocking(blocks):
+    # #253：正文或卡片里出现“验证码”“访问频繁”不判阻断。
+    assert await blocking_code_for_page(_BlockPage(blocks)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text,code",
+    [
+        ("请输入验证码", "captcha_detected"),
+        ("拖动滑块完成拼图", "captcha_detected"),
+        ("您的操作过于频繁，请稍后再试", "rate_limited"),
+    ],
+)
+async def test_short_prompt_outside_cards_is_blocking(text, code):
+    blocks = [
+        {"text": "不要透露验证码", "user_content": True},
+        {"text": text, "user_content": False},
+    ]
+    assert await blocking_code_for_page(_BlockPage(blocks)) == code
+
+
+@pytest.mark.asyncio
+async def test_blocking_urls_still_win_without_visible_text():
+    assert await blocking_code_for_page(_BlockPage([], "https://weibo.com/captcha")) == "captcha_detected"
+    assert await blocking_code_for_page(_BlockPage([], "https://weibo.com/sorry")) == "rate_limited"
+    assert await blocking_code_for_page(_BlockPage([], "https://passport.weibo.com/visitor")) == "login_required"
 
 
 def _async_marker(sink: dict, key: str):

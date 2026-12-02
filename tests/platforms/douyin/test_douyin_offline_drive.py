@@ -54,6 +54,9 @@ def test_dependency_direction():
         },
         "trippostcollect.runtime.visit_ledger": {"VisitLedger", "content_visits_path"},
         "trippostcollect.runtime.human_pointer": {"ElementNotInView", "pointer_for"},
+        "trippostcollect.runtime.visible_text": {
+            "DOUYIN_USER_CONTENT_SELECTORS", "phrase_hits", "short_text_blocks",
+        },
     }
     forbidden = {"config", "tools", "media_platform", "store", "base", "var", "model", "proxy", "cache", "scripts"}
     for path in (ROOT / "src/trippostcollect/platforms/douyin").glob("*.py"):

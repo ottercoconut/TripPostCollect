@@ -22,8 +22,10 @@ from trippostcollect.platforms.douyin.search_page import (
     DOUYIN_CAPTURE_RULES,
     DouyinPageCapture,
     blocking_code,
+    read_visible_risk,
 )
 from trippostcollect.runtime.page_capture import PageCaptureChannel
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 from trippostcollect.runtime.visit_ledger import VisitLedger, load_ledger
 
 
@@ -406,12 +408,13 @@ class Page:
         self.url = url
         self.logged_in = True
         self.risk: dict[str, Any] = {
-            "hits": [],
             "verify_host": False,
             "captcha_visible": False,
             "login_panel_visible": False,
             "hidden_captcha_count": 1,
         }
+        # 短文本块快照（runtime.visible_text 脚本的返回值）。
+        self.text_blocks: list[dict[str, Any]] = []
         self.cards: list[dict[str, Any]] = []
         self.avatars: list[dict[str, Any]] = [{"kind": "avatar", "visible": True}]
         self.switches: list[dict[str, Any]] = [{
@@ -499,6 +502,8 @@ class Page:
             return {"logged_in": self.logged_in}
         if "modal_id" in script and "feed-active-video" in script:
             return interpret_modal_state(script, self)
+        if SHORT_TEXT_BLOCKS_MARKER in script:
+            return list(self.text_blocks)
         if "captcha" in script:
             return dict(self.risk)
         if "userAgent" in script:
@@ -723,6 +728,80 @@ def test_hidden_captcha_container_is_not_a_hit():
     assert blocking_code({**hidden, "hits": ["请稍后再试"]}) == "rate_limited"
     assert blocking_code({**hidden, "login_panel_visible": True}) == "login_required"
     assert blocking_code({**hidden, "hits": ["验证码"], "login_panel_visible": True}) == "captcha_detected"
+
+
+def test_visible_risk_script_no_longer_scans_body_text():
+    # #253：容器脚本不再取整页 innerText 找短语；短语只从短文本块里取。
+    risk = DOM_SCRIPTS["douyin.visible_risk"]
+    assert "innerText" not in risk
+    assert "hits" not in risk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        # 搜索卡片、作品链接或浮层当前作品里的文字，包括单独一行。
+        [{"text": "收到验证码别告诉别人", "user_content": True}],
+        [{"text": "需要验证码", "user_content": True}],
+        [{"text": "人太多了请稍后再试", "user_content": True}],
+        # 卡片之外但超过短块阈值的长段落。
+        [{"text": "青岛旅游攻略：" + "景区操作过于频繁的黄牛很多，请稍后再试也别找他们。" * 2, "user_content": False}],
+    ],
+)
+async def test_card_or_long_text_with_risk_phrases_is_not_blocking(blocks):
+    page = Page()
+    page.text_blocks = blocks
+    snapshot = await read_visible_risk(page)
+    assert snapshot["hits"] == []
+    assert blocking_code(snapshot) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text,code",
+    [
+        ("请完成下列验证后继续", "captcha_detected"),
+        ("输入验证码", "captcha_detected"),
+        ("操作过于频繁，请稍后再试", "rate_limited"),
+    ],
+)
+async def test_short_risk_prompt_outside_cards_is_blocking(text, code):
+    page = Page()
+    page.text_blocks = [
+        {"text": "收到验证码别告诉别人", "user_content": True},
+        {"text": text, "user_content": False},
+    ]
+    assert blocking_code(await read_visible_risk(page)) == code
+
+
+@pytest.mark.asyncio
+async def test_card_text_with_risk_phrase_does_not_stop_a_search_page(tmp_path):
+    capture, _pages, page = harness(tmp_path)
+    capture.begin_search()
+    page.text_blocks = [{"text": "防骗提醒：验证码不要给任何人", "user_content": True}]
+    page.emit(Response(
+        page,
+        {"status_code": 0, "data": [], "has_more": 0, "extra": {"logid": "card"}},
+        url=_search_url("青岛"),
+    ))
+    result = await capture.search_info_by_keyword(keyword="青岛", offset=0, search_id="")
+    assert result["extra"]["logid"] == "card"
+
+
+@pytest.mark.asyncio
+async def test_short_risk_prompt_stops_a_search_page(tmp_path):
+    capture, _pages, page = harness(tmp_path)
+    capture.begin_search()
+    page.text_blocks = [{"text": "操作过于频繁，请稍后再试", "user_content": False}]
+    page.emit(Response(
+        page,
+        {"status_code": 0, "data": [], "has_more": 0, "extra": {"logid": "toast"}},
+        url=_search_url("青岛"),
+    ))
+    with pytest.raises(PlatformRuntimeError) as raised:
+        await capture.search_info_by_keyword(keyword="青岛", offset=0, search_id="")
+    assert raised.value.code == "rate_limited"
 
 
 @pytest.mark.asyncio

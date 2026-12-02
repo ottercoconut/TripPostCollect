@@ -8,6 +8,7 @@ import sys
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -21,6 +22,7 @@ from trippostcollect.platforms.douyin.detail_page import (
 )
 from trippostcollect.platforms.douyin.models import PlatformRuntimeError
 from trippostcollect.platforms.douyin.search_page import DouyinPageCapture
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 from trippostcollect.runtime.visit_ledger import content_visits_path
 
 
@@ -235,12 +237,13 @@ class Page:
         self.viewport_size = {"width": 1280, "height": 800}
         self.mouse = Mouse(self)
         self.risk = {
-            "hits": [],
             "verify_host": False,
             "captcha_visible": False,
             "login_panel_visible": False,
             "hidden_captcha_count": 0,
         }
+        # 短文本块快照（runtime.visible_text 脚本的返回值）。
+        self.text_blocks: list[dict] = []
         self.links: list[dict] = []
         self.profiles: list[tuple[int, dict, str]] = []
         self.post_payload: dict | None = None
@@ -263,8 +266,10 @@ class Page:
     def is_closed(self) -> bool:
         return self.closed
 
-    async def evaluate(self, script: str) -> dict:
-        if "验证码" in script:
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        if SHORT_TEXT_BLOCKS_MARKER in script:
+            return list(self.text_blocks)
+        if "captcha" in script:
             return dict(self.risk)
         raise AssertionError(script[:60])
 
@@ -479,6 +484,29 @@ async def test_unresolved_verification_is_not_a_failure(tmp_path, monkeypatch):
     assert observed.kind == "observed"
     assert observed.author_verified is None
     assert "author_verified" in observed.unresolved_fields
+
+
+@pytest.mark.asyncio
+async def test_note_text_mentioning_captcha_does_not_stop_fill(tmp_path, monkeypatch):
+    # #253：补缺链共用 read_visible_risk。作品里的短独立段落含“验证码”不判阻断。
+    pages, _ledger = _harness(tmp_path, monkeypatch)
+    page = pages.search_page
+    page.text_blocks = [{"text": "需要验证码", "user_content": True}]
+    page.post_payload = _post_list(AWEME, target_index=0)
+    observed = await pages.open_note_for_fill(AWEME, need_author=False)
+    assert observed.kind == "observed"
+    assert page.gotos == [NOTE]
+
+
+@pytest.mark.asyncio
+async def test_short_captcha_prompt_stops_fill(tmp_path, monkeypatch):
+    pages, _ledger = _harness(tmp_path, monkeypatch)
+    pages.search_page.text_blocks = [{"text": "请完成下列验证", "user_content": False}]
+    with pytest.raises(DouyinDetailFetchError) as caught:
+        await pages.open_note_for_fill(AWEME, need_author=False)
+    assert caught.value.runtime_blocking is True
+    assert caught.value.code == "captcha_detected"
+    assert pages.search_page.gotos == []
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ from trippostcollect.platforms.xhs.manual_wait import (
     XHSManualWaitBudget,
     XHSManualWaitBudgetExhausted,
 )
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 
 from .support import XiaoHongShuCrawler, config, make_capture
 
@@ -104,10 +105,22 @@ class FakePage:
         self.inner_text_hook: Callable[[FakePage], None] | None = None
         self.click_hook: Callable[[FakePage, str], None] | None = None
         self.text_error: Exception | None = None
+        self.text_blocks: list[dict[str, object]] | None = None
 
     @property
     def frames(self) -> list[FakePage]:
         return [self]
+
+    async def evaluate(self, script: str, arg: object = None) -> object:
+        # 主文档的短文本块（runtime.visible_text）。默认把每个词当成一个独立的短元素。
+        assert SHORT_TEXT_BLOCKS_MARKER in script
+        if self.inner_text_hook is not None:
+            self.inner_text_hook(self)
+        if self.text_error is not None:
+            raise self.text_error
+        if self.text_blocks is not None:
+            return list(self.text_blocks)
+        return [{"text": word, "user_content": False} for word in self.visible_text.split()]
 
     def locator(self, selector: str) -> FakeLocator:
         return FakeLocator(self, selector)
@@ -210,6 +223,79 @@ async def test_qrcode_reload_is_clamped_to_at_least_180_seconds(
         await login.login_by_qrcode()
 
     assert page.reload_times == [pytest.approx(180.0)]
+
+
+# 登录弹层下面的发现页卡片标题（#253）：都在 section.note-item 里。
+FEED_TITLES = (
+    "二维码已过期怎么办",
+    "已扫码却登不上？安全验证经验",
+    "账号异常、安全限制申诉记录",
+    "请在手机上确认登录的坑",
+)
+
+
+def _blocks(modal: tuple[str, ...], feed: tuple[str, ...] = FEED_TITLES) -> list[dict[str, object]]:
+    return [
+        *({"text": text, "user_content": False} for text in modal),
+        *({"text": text, "user_content": True} for text in feed),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_feed_card_titles_are_not_login_progress_or_terminal() -> None:
+    page = FakePage(FakeClock())
+    page.text_blocks = _blocks(("扫码登录", "打开小红书扫一扫"))
+    page.visible_selectors.add(XiaoHongShuLogin._QRCODE_SELECTOR)
+    login = make_login(page)
+
+    observation = await login._page_login_observation(page)
+
+    assert set(observation["login_or_qr"]) == {"扫码登录", "打开小红书扫一扫"}
+    assert observation["qr_visible"] is True
+    assert observation["manual_progress"] == []
+    assert observation["manual_in_progress"] is False
+    assert observation["qr_expired"] == []
+    assert observation["terminal_code"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("modal", "key", "expected"),
+    [
+        (("扫码登录", "已扫码，请在手机上确认"), "manual_in_progress", True),
+        (("扫码登录", "二维码已过期", "点击刷新"), "qr_expired", ["二维码已过期", "点击刷新"]),
+        (("账号异常",), "terminal_code", "xhs_account_exception"),
+        (("安全限制",), "terminal_code", "xhs_platform_security_limit_unspecified"),
+    ],
+)
+async def test_login_dialog_status_text_is_still_read(modal, key, expected) -> None:
+    page = FakePage(FakeClock())
+    page.text_blocks = _blocks(modal)
+    page.visible_selectors.add(XiaoHongShuLogin._QRCODE_SELECTOR)
+    login = make_login(page)
+
+    observation = await login._page_login_observation(page)
+
+    assert observation[key] == expected
+
+
+@pytest.mark.asyncio
+async def test_feed_titles_do_not_latch_the_qr_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 背景卡片标题里的“已扫码”“安全验证”不锁存人工处理，未扫码页面照常按 180 秒下限 reload。
+    clock = FakeClock()
+    page = FakePage(clock)
+    page.text_blocks = _blocks(("扫码登录", "打开小红书扫一扫"))
+    page.visible_selectors.add(XiaoHongShuLogin._QRCODE_SELECTOR)
+    login = make_login(page)
+    configure_virtual_login(monkeypatch, clock, wait_seconds=181)
+
+    with pytest.raises(XHSManualWaitBudgetExhausted):
+        await login.login_by_qrcode()
+
+    assert page.reload_times == [pytest.approx(180.0)]
+    assert login.terminal_context()["manual_progress_observed"] is False
 
 
 @pytest.mark.asyncio
