@@ -23,6 +23,8 @@
 > **授权记录（2026-11-25）：** 操作人授权临时解冻，同步 #213 微博历史刷新复用已入库正文图。
 >
 > **授权记录（2026-11-25）：** 操作人授权临时解冻，同步 #209 知乎按已见未入库 ID 准入的导入口径。
+>
+> **授权记录（2026-12-02）：** 操作人授权临时解冻，同步 #258 不可得记录表 `content_unavailable_targets`（迁移 26）。
 
 ## 数据库文件
 
@@ -60,7 +62,7 @@ staging；正式文件只有在根项目复验后才能原子晋升到 `data/med
 | 文件 | 表 |
 |---|---|
 | `db/source_platforms.sql` | `source_platforms` |
-| `db/web_posts.sql` | `web_posts`、`web_post_images`、`post_detail_repair_waivers` |
+| `db/web_posts.sql` | `web_posts`、`web_post_images`、`post_detail_repair_waivers`、`content_unavailable_targets` |
 | `db/ctf_captures.sql` | `ctf_captures`、`ctf_capture_images` |
 | `db/crawl_scheduler.sql` | `crawl_jobs`、`crawl_discovery_checkpoints`、`crawl_discovery_seen_candidates`、`crawl_discovery_candidate_exclusions`、`crawl_attempts`、`crawl_run_reports`、`profile_health_checks`；任务类型包含通用搜索和页面证据 |
 | `db/xhs_control.sql` | `xhs_accounts`、`xhs_account_events`、`xhs_account_leases`、`xhs_lease_processes`、`xhs_runs`、`xhs_discovery_checkpoints`、`xhs_discovery_seen_candidates` |
@@ -114,6 +116,15 @@ schema v20 为 `web_posts` 增加失败关闭的
 `raw_sample_json.content_detail_status`，不属于 discovery checkpoint、seen 或候选排除，也不把未观察
 详情变成有效详情。帖子删除时 waiver 随外键级联删除；普通修复、抓取和导入不得自动创建或撤销 waiver。
 schema migration `19/post_detail_repair_waivers` 记录该表已进入现行内容 schema。
+
+`content_unavailable_targets`（#258，schema migration `26/content_unavailable_targets`，建表即迁移，不改写已有数据）
+记录平台已确认不可得的内容目标，按 `platform_key + platform_post_id` 唯一；`web_post_id` 可空（知乎准入等目标本来
+没有内容行），帖子删除时置空、不级联删除。每行保存登记过的不可得码 `reason_code`、来源 `source`（修复入口的
+`repair:default`、`repair:refresh_all`、`repair:admit_seen`、`repair:fill_missing`，或手工登记 `manual`）、只含短码与
+计数的 `evidence_json`（不存 URL、正文、Cookie）、`run_id`、首次与最近确认时间；`source=manual` 时 `authorized_by`
+必填。重复确认以本次确认覆盖码、来源、证据、`run_id`、最近确认时间与授权人，只保留 `first_confirmed_at`。该表只供历史详情修复与回填的选目标排除，
+不是内容记录，也不属于 discovery checkpoint、seen 或候选排除，不影响正式搜索的来源耗尽判定；写入时机、码表与
+手工登记命令见运维手册「不可得记录」。
 
 当前结构不再保留“只入 `ctf_captures`、不入 `web_posts`”的内容形态。已有成功且内容就绪的页面级证据记录，应通过 `import_ctf_captures.py` 重新导入或同步，使用户查询统一落在 `web_posts` 上。
 
