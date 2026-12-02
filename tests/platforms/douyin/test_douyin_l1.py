@@ -641,8 +641,9 @@ class Context:
         self.pages.append(author)
         if self._on_page is not None:
             self._on_page(author)
-        for status, payload in self.page.profiles:
-            author.emit(Response(author, payload, status=status))
+        for item in self.page.profiles:
+            status, payload, *rest = item
+            author.emit(Response(author, payload, status=status, url=rest[0] if rest else None))
         if self.pending is not None:
             self.pending.page = author
 

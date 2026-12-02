@@ -43,6 +43,7 @@ from trippostcollect.platforms.douyin.detail_page import (
     DouyinDetailPages,
     DouyinFillObservation,
     note_page_url,
+    public_author_error_evidence,
 )
 from trippostcollect.platforms.douyin.models import (
     DataFetchError, PlatformRuntimeError, SearchResponseError, DouyinImageDownloadError,
@@ -480,6 +481,7 @@ class DouYinCrawler:
                         )
                         processed_count += 1
                         break
+                    evidence = public_author_error_evidence(exc.code, exc.evidence)
                     should_stop = accumulator.skip_candidate_failure(
                         aweme_id,
                         failure_scope="post",
@@ -491,6 +493,7 @@ class DouYinCrawler:
                         source_offset=requested_offset,
                         source_cursor=requested_search_id,
                         discovery_phase=discovery_phase,
+                        evidence=evidence,
                     )
                     processed_count += 1
                     if should_stop:

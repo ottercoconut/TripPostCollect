@@ -13,7 +13,7 @@ import random
 import re
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
@@ -62,6 +62,11 @@ MODAL_ADVANCED = "douyin_modal_advanced"
 AUTOPLAY_STILL_ON = "douyin_autoplay_still_on"
 MODAL_CLOSE_FAILED = "douyin_modal_close_failed"
 AUTHOR_LINK_MISSING = "author_link_missing"
+# 搜索卡片里已经没有 sec_uid 或 uid。打开浮层之前就能判定，不重试。
+AUTHOR_IDENTITY_MISSING = "author_identity_missing"
+# 本次点击后的资料响应业务 status_code 非 0，且不是验证或 401/403/429。不重试。
+AUTHOR_PROFILE_ERROR = "author_profile_error"
+AUTHOR_DETERMINISTIC_CODES = frozenset({AUTHOR_IDENTITY_MISSING, AUTHOR_PROFILE_ERROR})
 FILL_TARGET_NOT_IN_POST_LIST = "fill_target_not_in_post_list"
 FILL_TARGET_REDIRECTED = "fill_target_redirected"
 NOTE_NAVIGATION_FAILED = "note_navigation_failed"
@@ -104,6 +109,7 @@ class DouyinDetailFetchError(DataFetchError):
         *,
         runtime_blocking: bool = False,
         retryable: bool = True,
+        evidence: dict[str, Any] | None = None,
     ):
         super().__init__(f"douyin detail failed: aweme_id={aweme_id or '<missing>'}, code={code}")
         self.aweme_id = aweme_id
@@ -111,6 +117,7 @@ class DouyinDetailFetchError(DataFetchError):
         self.attempts = max(1, int(attempts))
         self.runtime_blocking = runtime_blocking
         self.retryable = bool(retryable) and not runtime_blocking
+        self.evidence = _public_profile_evidence(evidence)
 
 
 def author_page_url_matches(url: str, sec_uid: str) -> bool:
@@ -166,6 +173,112 @@ def profile_runtime_code(captured: CapturedResponse) -> str | None:
     if status == 403:
         return BLOCKED_OR_FORBIDDEN
     return None
+
+
+def profile_business_status(payload: Any) -> int | None:
+    """资料响应的业务 ``status_code``。只认整数和整数字符串。"""
+
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("status_code")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        digits = text[1:] if text.startswith("-") else text
+        if digits.isdigit():
+            return int(text)
+    return None
+
+
+def profile_status_msg_present(payload: Any) -> bool:
+    """``status_msg`` 是否有内容。不返回文本本身。"""
+
+    if not isinstance(payload, dict) or "status_msg" not in payload:
+        return False
+    message = payload.get("status_msg")
+    if message is None:
+        return False
+    if isinstance(message, str):
+        return bool(message.strip())
+    return True
+
+
+def profile_error_evidence(payload: Any) -> dict[str, int | bool]:
+    status = profile_business_status(payload)
+    return {
+        "status_code": int(status if status is not None else 0),
+        "status_msg_present": profile_status_msg_present(payload),
+    }
+
+
+def _public_profile_evidence(evidence: Any) -> dict[str, int | bool]:
+    if not isinstance(evidence, dict):
+        return {}
+    status = evidence.get("status_code")
+    present = evidence.get("status_msg_present")
+    if isinstance(status, bool) or not isinstance(status, int) or not isinstance(present, bool):
+        return {}
+    return {"status_code": status, "status_msg_present": present}
+
+
+def public_author_error_evidence(code: str, evidence: Any) -> dict[str, int | bool] | None:
+    """候选失败可以落盘的资料错误证据。只含状态码和「有没有 status_msg」。"""
+
+    if code != AUTHOR_PROFILE_ERROR:
+        return None
+    public = _public_profile_evidence(evidence)
+    if not public:
+        return None
+    return public
+
+
+def profile_request_sec_uid(url: str) -> str:
+    """资料请求查询串里的 ``sec_user_id``。没有时为空串。"""
+
+    values = parse_qs(urlsplit(str(url or "")).query).get("sec_user_id") or []
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def profile_targets_author(captured: CapturedResponse, *, sec_uid: str, uid: str) -> bool | None:
+    """这次资料响应是不是目标作者。
+
+    响应 ``user.sec_uid`` / ``user.uid`` 能对上就用响应；用户节点没有 ``sec_uid`` 时再看请求参数
+    ``sec_user_id``。任一标识与目标不符就是其他人（登录账号自己的资料会混在同一标签里）。
+    响应和请求都看不出是谁时返回 None，调用方把本次点击后第一条这样的资料响应当作该作者的答复。
+    """
+
+    payload = captured.json if isinstance(captured.json, dict) else None
+    user = payload.get("user") if isinstance(payload, dict) and isinstance(payload.get("user"), dict) else {}
+    found_sec = str(user.get("sec_uid") or "").strip()
+    found_uid = str(user.get("uid") or "").strip()
+    if not found_sec:
+        found_sec = profile_request_sec_uid(captured.request_url)
+    if not found_sec and not found_uid:
+        return None
+    wanted_uid = str(uid or "").strip()
+    if (found_sec and found_sec != sec_uid) or (found_uid and wanted_uid and found_uid != wanted_uid):
+        return False
+    if found_sec == sec_uid or (found_uid and found_uid == wanted_uid):
+        return True
+    return None
+
+
+def profile_business_error_for_author(
+    captured: CapturedResponse, *, sec_uid: str, uid: str,
+) -> bool:
+    """业务 ``status_code`` 非 0，且是目标作者或无法判断归属。"""
+
+    status = profile_business_status(captured.json)
+    if status is None or status == 0:
+        return False
+    return profile_targets_author(captured, sec_uid=sec_uid, uid=uid) is not False
 
 
 def profile_matches(payload: Any, *, sec_uid: str, uid: str) -> bool:
@@ -342,7 +455,7 @@ class DouyinDetailPages:
             try:
                 return await self._open_once(aweme, search_visit_id=search_visit_id)
             except DouyinDetailFetchError as exc:
-                if exc.runtime_blocking or not exc.retryable:
+                if exc.runtime_blocking or not exc.retryable or exc.code in AUTHOR_DETERMINISTIC_CODES:
                     exc.attempts = attempt
                     raise
                 last_code = exc.code
@@ -360,10 +473,13 @@ class DouyinDetailPages:
     async def _open_once(self, aweme: dict[str, Any], *, search_visit_id: str) -> dict[str, Any]:
         aweme_id = str(aweme.get("aweme_id") or "")
         author = aweme.get("author") if isinstance(aweme.get("author"), dict) else {}
-        sec_uid = str(author.get("sec_uid") or author.get("sec_user_id") or "")
-        uid = str(author.get("uid") or "")
+        sec_uid = str(author.get("sec_uid") or author.get("sec_user_id") or "").strip()
+        uid = str(author.get("uid") or "").strip()
         self._raise_if_closed()
         await self._raise_if_blocking(self.search_page, aweme_id)
+        # sec_uid / uid 来自本轮搜索卡片，打开浮层前已知。缺了不会因为再开一次浮层而出现。
+        if not sec_uid or not uid:
+            raise self._candidate(aweme_id, AUTHOR_IDENTITY_MISSING, retryable=False)
         click_id = await self._click_card(aweme_id)
         state, detail_visit = await self._wait_modal(aweme_id, click_id)
         if not detail_visit:
@@ -550,7 +666,7 @@ class DouyinDetailPages:
         detail_visit: str,
     ) -> tuple[dict[str, Any], str]:
         if not sec_uid or not uid:
-            raise self._candidate(aweme_id, AUTHOR_LINK_MISSING)
+            raise self._candidate(aweme_id, AUTHOR_IDENTITY_MISSING, retryable=False)
         avatar = await self._first_visible(self.search_page.locator(AVATAR_SELECTOR), aweme_id)
         if avatar is None:
             raise self._candidate(aweme_id, AUTHOR_LINK_MISSING)
@@ -668,9 +784,12 @@ class DouyinDetailPages:
         def predicate(item: Any) -> bool:
             if not isinstance(item, CapturedResponse):
                 return False
-            if profile_runtime_code(item):
+            # 与补缺链一致：verify_check 和 401/403/429 都是运行级，不能等成候选失败。
+            if captured_runtime_code(item):
                 return True
-            return profile_matches(item.json, sec_uid=sec_uid, uid=uid)
+            if profile_matches(item.json, sec_uid=sec_uid, uid=uid):
+                return True
+            return profile_business_error_for_author(item, sec_uid=sec_uid, uid=uid)
 
         captured = await self.channel.wait_for(
             DOUYIN_USER_PROFILE_RULE.name,
@@ -680,9 +799,16 @@ class DouyinDetailPages:
         )
         if not isinstance(captured, CapturedResponse):
             raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
-        code = profile_runtime_code(captured)
+        code = captured_runtime_code(captured)
         if code:
             raise self._runtime(aweme_id, code)
+        if profile_business_error_for_author(captured, sec_uid=sec_uid, uid=uid):
+            raise self._candidate(
+                aweme_id,
+                AUTHOR_PROFILE_ERROR,
+                retryable=False,
+                evidence=profile_error_evidence(captured.json),
+            )
         if not profile_matches(captured.json, sec_uid=sec_uid, uid=uid):
             raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
         return captured
@@ -873,8 +999,15 @@ class DouyinDetailPages:
         if _page_closed(self.search_page):
             raise self._runtime(aweme_id, BROWSER_TARGET_CLOSED)
 
-    def _candidate(self, aweme_id: str, code: str) -> DouyinDetailFetchError:
-        return DouyinDetailFetchError(aweme_id, code)
+    def _candidate(
+        self,
+        aweme_id: str,
+        code: str,
+        *,
+        retryable: bool = True,
+        evidence: dict[str, Any] | None = None,
+    ) -> DouyinDetailFetchError:
+        return DouyinDetailFetchError(aweme_id, code, retryable=retryable, evidence=evidence)
 
     def _runtime(self, aweme_id: str, code: str) -> DouyinDetailFetchError:
         return DouyinDetailFetchError(aweme_id, code, runtime_blocking=True, retryable=False)
