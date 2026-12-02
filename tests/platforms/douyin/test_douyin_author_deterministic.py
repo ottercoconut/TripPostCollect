@@ -13,6 +13,8 @@ from trippostcollect.platforms.douyin.detail_page import (
     AUTHOR_DETERMINISTIC_CODES,
     AUTHOR_IDENTITY_MISSING,
     AUTHOR_PROFILE_ERROR,
+    AUTHOR_PROFILE_ERROR_REPEATED,
+    AUTHOR_PROFILE_ERROR_RUNTIME_STREAK,
     DouyinDetailFetchError,
     profile_error_evidence,
     profile_targets_author,
@@ -205,6 +207,40 @@ async def test_another_authors_error_does_not_hide_the_matching_profile(monkeypa
     opened = await pages.open_from_search(image_aweme())
     assert opened["creator_profile"]["user"]["uid"] == UID
     assert page.clicks.count("card") == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_profile_business_errors_escalate_to_runtime(monkeypatch, tmp_path):
+    """连续 3 个候选作者资料都是非 0 业务码：第 3 个停轮，不再当个别作者失败写进已处理表。"""
+    _quiet(monkeypatch)
+    _capture, pages, page = harness(tmp_path)
+    for expected in (False, False, True):
+        _arm_author(page)
+        page.profiles = [(200, {"status_code": 2099}, _profile_url(SEC))]
+        with pytest.raises(DouyinDetailFetchError) as raised:
+            await pages.open_from_search(image_aweme())
+        if expected:
+            assert raised.value.code == AUTHOR_PROFILE_ERROR_REPEATED
+            assert raised.value.runtime_blocking is True
+        else:
+            assert raised.value.code == AUTHOR_PROFILE_ERROR
+            assert raised.value.runtime_blocking is False
+
+
+@pytest.mark.asyncio
+async def test_successful_profile_resets_the_profile_error_streak(monkeypatch, tmp_path):
+    _quiet(monkeypatch)
+    _capture, pages, page = harness(tmp_path)
+    pages._author_profile_error_streak = AUTHOR_PROFILE_ERROR_RUNTIME_STREAK - 1
+    _arm_author(page)
+    page.profiles = [(200, profile_user(), _profile_url(SEC))]
+    await pages.open_from_search(image_aweme())
+    assert pages._author_profile_error_streak == 0
+    _arm_author(page)
+    page.profiles = [(200, {"status_code": 2099}, _profile_url(SEC))]
+    with pytest.raises(DouyinDetailFetchError) as raised:
+        await pages.open_from_search(image_aweme())
+    assert raised.value.code == AUTHOR_PROFILE_ERROR
 
 
 @pytest.mark.asyncio

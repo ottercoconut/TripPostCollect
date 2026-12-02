@@ -67,6 +67,10 @@ AUTHOR_IDENTITY_MISSING = "author_identity_missing"
 # 本次点击后的资料响应业务 status_code 非 0，且不是验证或 401/403/429。不重试。
 AUTHOR_PROFILE_ERROR = "author_profile_error"
 AUTHOR_DETERMINISTIC_CODES = frozenset({AUTHOR_IDENTITY_MISSING, AUTHOR_PROFILE_ERROR})
+# 连续这么多个候选的作者资料都是非 0 业务码（中间没有一次成功资料），就不再当作个别作者封禁/注销，
+# 按运行级停轮：限流或风控若以未知业务码出现，不能逐条写成已处理候选而被掩盖。
+AUTHOR_PROFILE_ERROR_RUNTIME_STREAK = 3
+AUTHOR_PROFILE_ERROR_REPEATED = "author_profile_error_repeated"
 FILL_TARGET_NOT_IN_POST_LIST = "fill_target_not_in_post_list"
 FILL_TARGET_REDIRECTED = "fill_target_redirected"
 NOTE_NAVIGATION_FAILED = "note_navigation_failed"
@@ -447,6 +451,8 @@ class DouyinDetailPages:
         self.channel = capture.channel
         # start() 里一轮只建一个实例。只在资料成功、即将停留时记入，不落盘，不跨轮。
         self._visited_author_keys: set[str] = set()
+        # 连续作者资料业务错误计数；任一成功资料清零。
+        self._author_profile_error_streak = 0
 
     async def open_from_search(self, aweme: dict[str, Any], *, search_visit_id: str = "") -> dict[str, Any]:
         aweme_id = str(aweme.get("aweme_id") or "")
@@ -803,6 +809,9 @@ class DouyinDetailPages:
         if code:
             raise self._runtime(aweme_id, code)
         if profile_business_error_for_author(captured, sec_uid=sec_uid, uid=uid):
+            self._author_profile_error_streak += 1
+            if self._author_profile_error_streak >= AUTHOR_PROFILE_ERROR_RUNTIME_STREAK:
+                raise self._runtime(aweme_id, AUTHOR_PROFILE_ERROR_REPEATED)
             raise self._candidate(
                 aweme_id,
                 AUTHOR_PROFILE_ERROR,
@@ -811,6 +820,7 @@ class DouyinDetailPages:
             )
         if not profile_matches(captured.json, sec_uid=sec_uid, uid=uid):
             raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
+        self._author_profile_error_streak = 0
         return captured
 
     async def _close_until_gone(self, aweme_id: str) -> None:
