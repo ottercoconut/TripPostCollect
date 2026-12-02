@@ -12,13 +12,8 @@ from typing import Any
 
 DOM_SCRIPTS: dict[str, str] = {
     # 隐藏的空验证码容器常驻 DOM。必须同时看尺寸、display、visibility、opacity 和是否在可视区。
+    # 可见短语不在这里扫整页正文（#253）：search_page.read_visible_risk 只从短文本块里取 hits。
     "douyin.visible_risk": """() => {
-  const text = document.body ? (document.body.innerText || "") : "";
-  const phrases = ["验证码", "请完成下列验证", "操作过于频繁", "请稍后再试", "访问太频繁", "请求过于频繁"];
-  const hits = [];
-  for (let i = 0; i < phrases.length; i += 1) {
-    if (text.indexOf(phrases[i]) !== -1) hits.push(phrases[i]);
-  }
   const host = String(location.host || "").toLowerCase();
   const verifyHost = host.indexOf("captcha") !== -1 || host.indexOf("verify") !== -1;
   const visible = (el) => {
@@ -40,7 +35,6 @@ DOM_SCRIPTS: dict[str, str] = {
     if (!visible(captchaNodes[i])) hiddenCaptcha += 1;
   }
   return {
-    hits: hits,
     verify_host: verifyHost,
     captcha_visible: captchaNodes.some(visible),
     login_panel_visible: loginNodes.some(visible),

@@ -20,6 +20,11 @@ from trippostcollect.platforms.weibo.page_scripts import STATE_SCRIPTS, read_dom
 from trippostcollect.platforms.weibo.time_window import search_filter_signature
 from trippostcollect.runtime.human_flow import human_scroll, load_behavior_profile
 from trippostcollect.runtime.page_capture import CaptureRule, PageCaptureChannel
+from trippostcollect.runtime.visible_text import (
+    WEIBO_USER_CONTENT_SELECTORS,
+    phrase_hits,
+    short_text_blocks,
+)
 from trippostcollect.runtime.visit_ledger import VisitLedger, content_visits_path
 
 
@@ -50,10 +55,11 @@ WEIBO_VERIFY_URL_RE = re.compile(
     r"/(?:captcha|verify|challenge|security)(?:[/?#]|$)",
     re.I,
 )
-WEIBO_VERIFY_LOCATORS = (
-    "text=安全验证",
-    "text=验证码",
-    "text=拖动滑块",
+# 可见文案只在短文本块里认，搜索卡片内的不算（#253，见 runtime.visible_text）。
+WEIBO_VERIFY_TEXTS = (
+    "安全验证",
+    "验证码",
+    "拖动滑块",
 )
 # 频控：假设路径 sorry/frequency/abuse，并认可见「访问频繁」「操作过于频繁」。
 WEIBO_RATE_LIMIT_URL_RE = re.compile(
@@ -61,9 +67,9 @@ WEIBO_RATE_LIMIT_URL_RE = re.compile(
     r"/(?:sorry|frequency|abuse)(?:[/?#]|$)",
     re.I,
 )
-WEIBO_RATE_LIMIT_LOCATORS = (
-    "text=访问频繁",
-    "text=操作过于频繁",
+WEIBO_RATE_LIMIT_TEXTS = (
+    "访问频繁",
+    "操作过于频繁",
 )
 API_RESOURCE_TYPES = frozenset({"xhr", "fetch"})
 WEIBO_SHOW_RULE = CaptureRule(
@@ -286,30 +292,27 @@ def classify_search_page(raw: Any, *, page_number: int) -> WeiboSearchSnapshot:
     )
 
 
-async def _any_visible(page: Any, selectors: tuple[str, ...]) -> bool:
-    for selector in selectors:
-        try:
-            locator = page.locator(selector)
-            if await locator.count() <= 0:
-                continue
-            target = locator.first if hasattr(locator, "first") else locator
-            if await target.is_visible():
-                return True
-        except Exception:
-            logger.debug("[WeiboPageCapture] visible probe failed selector=%s", selector)
-            continue
-    return False
+async def _visible_blocking_texts(page: Any) -> list[str]:
+    try:
+        return await short_text_blocks(page, user_content=WEIBO_USER_CONTENT_SELECTORS)
+    except Exception:
+        logger.debug("[WeiboPageCapture] visible text probe failed")
+        return []
 
 
 async def blocking_code_for_page(page: Any) -> str | None:
-    """可见特征先于 URL。验证先于频控，频控先于登录。"""
+    """可见特征先于 URL。验证先于频控，频控先于登录。
 
-    if await _any_visible(page, WEIBO_VERIFY_LOCATORS):
+    可见文案只认不在搜索卡片里的短文本块，正文或卡片里出现“验证码”“访问频繁”不判阻断（#253）。
+    """
+
+    texts = await _visible_blocking_texts(page)
+    if phrase_hits(texts, WEIBO_VERIFY_TEXTS):
         return "captcha_detected"
     url_code = blocking_code_for_url(str(getattr(page, "url", "") or ""))
     if url_code == "captcha_detected":
         return url_code
-    if await _any_visible(page, WEIBO_RATE_LIMIT_LOCATORS) or url_code == "rate_limited":
+    if phrase_hits(texts, WEIBO_RATE_LIMIT_TEXTS) or url_code == "rate_limited":
         return "rate_limited"
     return url_code
 

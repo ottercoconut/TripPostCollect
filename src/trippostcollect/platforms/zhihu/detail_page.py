@@ -25,6 +25,11 @@ from trippostcollect.platforms.zhihu.parser import (
 )
 from trippostcollect.runtime.human_flow import human_scroll, load_behavior_profile
 from trippostcollect.runtime.human_pointer import ElementNotInView, pointer_for
+from trippostcollect.runtime.visible_text import (
+    ZHIHU_USER_CONTENT_SELECTORS,
+    phrase_hits,
+    short_text_blocks,
+)
 
 
 logger = logging.getLogger("TripPostCollect")
@@ -47,21 +52,20 @@ ZHIHU_LOGIN_URL_RE = re.compile(
     r"(?:^|zhihu\.com)/(?:signin|login|signup)(?:[/?#]|$)",
     re.I,
 )
-ZHIHU_LOGIN_LOCATORS = (
-    ".signFlowModal",
-    "text=密码登录",
-)
+ZHIHU_LOGIN_LOCATORS = (".signFlowModal",)
+# 可见文案只在短文本块里认，``.ContentItem`` 里的标题和正文不算（#253，见 runtime.visible_text）。
+ZHIHU_LOGIN_TEXTS = ("密码登录",)
 # 安全验证页：www.zhihu.com/account/unhuman。页面上另认「安全验证」「人机验证」
 # 「请完成验证」「拖动滑块」。
 ZHIHU_VERIFY_URL_RE = re.compile(
     r"(?:^|zhihu\.com)/(?:account/unhuman|challenge|captcha)(?:[/?#]|$)",
     re.I,
 )
-ZHIHU_VERIFY_LOCATORS = (
-    "text=安全验证",
-    "text=人机验证",
-    "text=请完成验证",
-    "text=拖动滑块",
+ZHIHU_VERIFY_TEXTS = (
+    "安全验证",
+    "人机验证",
+    "请完成验证",
+    "拖动滑块",
 )
 
 DETAIL_CARD_MISSING = "detail_card_missing"
@@ -730,12 +734,30 @@ class ZhihuDetailPages:
     async def _raise_if_blocking(self, page: Any) -> None:
         self._raise_if_closed(page, "detail page")
         code = blocking_code_for_url(getattr(page, "url", "") or "")
-        if code is None and await self._markers_visible(page, ZHIHU_VERIFY_LOCATORS):
+        texts: list[str] = []
+        if code is None:
+            texts = await self._blocking_texts(page)
+        if code is None and phrase_hits(texts, ZHIHU_VERIFY_TEXTS):
             code = "captcha_detected"
-        if code is None and await self._markers_visible(page, ZHIHU_LOGIN_LOCATORS):
+        if code is None and (
+            await self._markers_visible(page, ZHIHU_LOGIN_LOCATORS)
+            or phrase_hits(texts, ZHIHU_LOGIN_TEXTS)
+        ):
             code = "login_required"
         if code is not None:
             raise self._runtime_bare(code)
+
+    async def _blocking_texts(self, page: Any) -> list[str]:
+        """不在搜索结果标题里的短文本块（#253）。读不到时按没有可见文案处理。"""
+
+        try:
+            return await short_text_blocks(page, user_content=ZHIHU_USER_CONTENT_SELECTORS)
+        except (PlaywrightError, PlaywrightTimeoutError) as exc:
+            if _closed_error(exc) or _page_closed(page):
+                raise self._runtime_bare(BROWSER_TARGET_CLOSED) from exc
+            return []
+        except Exception:
+            return []
 
     async def _markers_visible(self, page: Any, selectors: tuple[str, ...]) -> bool:
         for selector in selectors:
