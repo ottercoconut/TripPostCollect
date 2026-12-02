@@ -24,6 +24,11 @@ from trippostcollect.platforms.douyin.parser import (
     validate_douyin_search_response,
 )
 from trippostcollect.runtime.page_capture import CapturedResponse, CaptureRule, PageCaptureChannel
+from trippostcollect.runtime.visible_text import (
+    DOUYIN_USER_CONTENT_SELECTORS,
+    phrase_hits,
+    short_text_blocks,
+)
 from trippostcollect.runtime.visit_ledger import VisitLedger, content_visits_path
 
 
@@ -84,8 +89,25 @@ BROWSER_SEARCH_RESPONSE_MISSING = "browser_search_response_missing"
 SEARCH_SCROLL_ATTEMPTS = 8
 
 
+async def read_visible_risk(page: Any) -> dict[str, Any]:
+    """容器与验证域名取自 ``douyin.visible_risk``；短语命中 ``hits`` 只认短文本块（#253）。
+
+    搜索卡片、作品链接和浮层当前作品里的文字不算，正文里的“验证码”“请稍后再试”不判阻断。
+    脚本异常原样抛给调用方。
+    """
+
+    raw = await read_dom(page, "douyin.visible_risk")
+    snapshot = dict(raw) if isinstance(raw, dict) else {}
+    texts = await short_text_blocks(page, user_content=DOUYIN_USER_CONTENT_SELECTORS)
+    snapshot["hits"] = sorted(phrase_hits(texts, CAPTCHA_PHRASES | RATE_LIMIT_PHRASES))
+    return snapshot
+
+
 def blocking_code(snapshot: Any) -> str | None:
-    """可见验证先于频控，频控先于登录面板。仅有隐藏验证码容器时不命中。"""
+    """可见验证先于频控，频控先于登录面板。仅有隐藏验证码容器时不命中。
+
+    ``hits`` 由 ``read_visible_risk`` 从短文本块里取，不是整页正文。
+    """
 
     if not isinstance(snapshot, dict):
         return None
@@ -179,7 +201,7 @@ class DouyinPageCapture:
     async def confirm_login(self, page: Any) -> str | None:
         """返回阻断码；已登录返回 None。不读 Cookie，也不把 HasUserLogin 原值写入账本。"""
 
-        code = blocking_code(await read_dom(page, "douyin.visible_risk"))
+        code = blocking_code(await read_visible_risk(page))
         if code:
             logger.error("[DouyinPageCapture.confirm_login] homepage blocked code=%s", code)
             return code
@@ -326,7 +348,7 @@ class DouyinPageCapture:
         page = self.page
         if page is None:
             return
-        code = blocking_code(await read_dom(page, "douyin.visible_risk"))
+        code = blocking_code(await read_visible_risk(page))
         if code:
             logger.error("[DouyinPageCapture.search_info_by_keyword] visible risk code=%s", code)
             raise PlatformRuntimeError(f"douyin search blocked: {code}", code=code)

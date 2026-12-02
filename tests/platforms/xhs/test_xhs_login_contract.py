@@ -20,6 +20,7 @@ from trippostcollect.platforms.xhs.manual_wait import (
     XHSManualWaitBudgetExhausted,
 )
 
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 from trippostcollect.runtime.visit_ledger import load_ledger
 
 from .support import XiaoHongShuCrawler, config, make_capture
@@ -515,6 +516,11 @@ class _LoginFlowPage(Emitter):
     @property
     def frames(self) -> list["_LoginFlowPage"]:
         return [self]
+
+    async def evaluate(self, script: str, arg: object = None) -> object:
+        # 主文档的短文本块（runtime.visible_text）。每个词当成一个独立的短元素。
+        assert SHORT_TEXT_BLOCKS_MARKER in script
+        return [{"text": word, "user_content": False} for word in self.visible_text.split()]
 
     async def add_init_script(self, *args: object, **kwargs: object) -> None:
         self.init_scripts.append((args, kwargs))

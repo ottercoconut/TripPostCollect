@@ -34,6 +34,7 @@ from trippostcollect.platforms.xhs.errors import PlatformRuntimeError
 from trippostcollect.platforms.xhs.manual_wait import XHSManualWaitBudget
 from trippostcollect.platforms.xhs.page_scripts import dom_qr_ready
 from trippostcollect.runtime.human_pointer import Box, pointer_for
+from trippostcollect.runtime.visible_text import XHS_USER_CONTENT_SELECTORS, short_text_blocks
 
 logger = logging.getLogger("TripPostCollect")
 
@@ -234,12 +235,35 @@ class XiaoHongShuLogin:
 
     @staticmethod
     async def _visible_page_text(page: Page) -> str:
-        """Read rendered text so hidden fallback login DOM is not evidence."""
+        """Read rendered text so hidden fallback login DOM is not evidence.
+
+        主文档只取不在笔记卡片、浮层正文与评论里的短文本块（#253）：登录弹层下面的发现页
+        卡片标题里出现“二维码”“安全验证”“账号异常”时，不能当成登录进展或安全限制。登录弹层的
+        状态文字（扫码登录、已扫码、二维码已过期等）都是短块，照常读取。子 frame 仍读整段 body。
+        """
         parts: list[str] = []
         frames = getattr(page, "frames", None)
         targets = list(frames) if frames else [page]
+        main_frame = getattr(page, "main_frame", None)
         locator_supported = False
         for target in targets:
+            if target is page or (main_frame is not None and target is main_frame):
+                if not callable(getattr(target, "evaluate", None)):
+                    continue
+                locator_supported = True
+                try:
+                    blocks = await asyncio.wait_for(
+                        short_text_blocks(
+                            target,
+                            user_content=XHS_USER_CONTENT_SELECTORS,
+                        ),
+                        timeout=2.0,
+                    )
+                    # 块之间以空格相连，与 visible_page_state 同一口径。
+                    parts.append(" ".join(blocks))
+                except Exception:
+                    continue
+                continue
             locator = getattr(target, "locator", None)
             if not callable(locator):
                 continue

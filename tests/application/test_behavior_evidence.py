@@ -13,6 +13,7 @@ from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -28,6 +29,7 @@ xhs_behavior = import_module("trippostcollect.platforms.xhs.behavior")
 runtime_behavior = import_module("trippostcollect.runtime.behavior")
 human_flow = import_module("trippostcollect.runtime.human_flow")
 human_pointer = import_module("trippostcollect.runtime.human_pointer")
+SHORT_TEXT_BLOCKS_MARKER = import_module("trippostcollect.runtime.visible_text").SHORT_TEXT_BLOCKS_MARKER
 
 
 def _fork_behavior_adapter():
@@ -209,12 +211,18 @@ class FakePage:
         self.goto_calls: list[str] = []
         self.main_frame = FakeFrame(text)
         self.frames = [self.main_frame]
+        self.text_blocks: list[dict] | None = None
 
     def locator(self, selector: str) -> FakeLocator:
         assert selector == "body"
         return FakeLocator(self.text)
 
-    async def evaluate(self, script: str) -> dict:
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        if SHORT_TEXT_BLOCKS_MARKER in script:
+            # 默认把每个词当成页面上一个独立的短元素；需要卡片或长段落时由测试给出 text_blocks。
+            if self.text_blocks is not None:
+                return list(self.text_blocks)
+            return [{"text": word, "user_content": False} for word in self.text.split()]
         if 'querySelectorAll("a, button' in script:
             return self.login_control_visible
         if "card_count:" in script:
@@ -534,6 +542,83 @@ async def test_xhs_nested_security_frame_prioritizes_rate_limit() -> None:
     assert markers["captcha_or_verify"] is True
     assert markers["rate_limited"] is True
     assert runtime_behavior.visible_challenge(markers) == "rate_limited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.xiaohongshu.com/search_result?keyword=青岛",
+        "https://s.weibo.com/weibo?q=青岛&nodup=1",
+        "https://www.douyin.com/search/青岛",
+    ],
+)
+async def test_card_titles_and_long_text_with_blocking_words_are_not_challenges(url: str) -> None:
+    # #253：卡片标题与正文长段落里的“安全限制”“访问频繁”“验证码”“请先登录”不触发阻断。
+    page = FakePage("", url=url)
+    page.text_blocks = [
+        {"text": "发现", "user_content": False},
+        {"text": "账号异常怎么申诉？安全限制解除经验", "user_content": True},
+        {"text": "景区访问频繁排队，请先登录小程序预约", "user_content": True},
+        {"text": "人机验证 captcha 一直过不去", "user_content": True},
+        {
+            "text": "青岛八大关攻略：门口拒绝访问的黄牛很多，有人让你提供图形验证码就是诈骗，访问过于频繁会被限流。",
+            "user_content": False,
+        },
+    ]
+
+    text, markers = await runtime_behavior.visible_page_state(page)
+
+    assert "安全限制" not in text and "验证码" not in text
+    assert runtime_behavior.visible_challenge(markers) == ""
+    assert not any(markers.values())
+
+
+@pytest.mark.asyncio
+async def test_short_standalone_verification_code_line_is_not_a_challenge() -> None:
+    # 「需要验证码」不含行为阶段的验证/登录/频控短语，单独成行也不判阻断。
+    page = FakePage("", url="https://www.zhihu.com/question/1/answer/2")
+    page.text_blocks = [{"text": "需要验证码", "user_content": False}]
+
+    _, markers = await runtime_behavior.visible_page_state(page)
+
+    assert runtime_behavior.visible_challenge(markers) == ""
+    assert not any(markers.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("blocks", "challenge"),
+    [
+        (["安全限制", "账号异常，请稍后重试"], "platform_security_limit"),
+        (["请完成安全验证"], "captcha_or_verify"),
+        (["访问过于频繁，请稍后再试"], "rate_limited"),
+        (["请先登录"], "login_required"),
+    ],
+)
+async def test_short_prompt_outside_cards_is_still_a_challenge(blocks: list[str], challenge: str) -> None:
+    page = FakePage("", url="https://www.xiaohongshu.com/search_result?keyword=青岛")
+    page.text_blocks = [
+        {"text": "账号异常怎么申诉？", "user_content": True},
+        *({"text": text, "user_content": False} for text in blocks),
+    ]
+
+    _, markers = await runtime_behavior.visible_page_state(page)
+
+    assert runtime_behavior.visible_challenge(markers) == challenge
+
+
+@pytest.mark.asyncio
+async def test_child_frame_text_is_still_read_whole() -> None:
+    # 子 frame 不受短块阈值限制：461/471 验证页的英文长提示照常命中。
+    page = FakePage("", url="https://www.xiaohongshu.com/search_result?keyword=青岛")
+    page.text_blocks = [{"text": "账号异常怎么申诉？", "user_content": True}]
+    page.frames.append(FakeFrame("Security Verification Requests too frequent. Try again after 1 minute."))
+
+    _, markers = await runtime_behavior.visible_page_state(page)
+
+    assert markers["rate_limited"] is True
+    assert markers["platform_security_limit"] is False
 
 
 @pytest.mark.asyncio

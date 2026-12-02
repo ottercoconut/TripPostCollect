@@ -17,6 +17,7 @@ from playwright.async_api import Page
 from trippostcollect.records.text_signals import is_xhs_sms_terminal_text
 from trippostcollect.runtime.human_flow import ListAreaProbe, dwell_on_list, load_behavior_profile
 from trippostcollect.runtime.helpers import utc_now
+from trippostcollect.runtime.visible_text import ALL_USER_CONTENT_SELECTORS, short_text_blocks
 
 
 HUMAN_BEHAVIOR_TIMEOUT_BUDGET_SECONDS = 240
@@ -74,13 +75,24 @@ async def runtime_fingerprint(page: Page) -> dict[str, Any]:
         )
 
 
-async def visible_page_state(page: Page) -> tuple[str, dict[str, bool]]:
+async def visible_blocking_text(page: Page) -> str:
+    """阻断判定用的可见文字。
+
+    主文档只取不在已知用户内容容器里的短文本块（#253），帖子正文、搜索卡片和评论里的
+    “验证码”“访问频繁”“安全限制”等字样不会单独触发阻断。子 frame 仍取整段 body 文本：
+    这几个平台不在 iframe 里渲染用户内容，小红书 461/471 的验证页就在子 frame 里，
+    其英文提示（如 ``Requests too frequent. Try again after 1 minute.``）比短块阈值长。
+    块之间以空格相连，跨块的短信终态组合判定与原来按整页规范化后的口径一致。
+    """
     text_parts: list[str] = []
     try:
-        text = await page.locator("body").inner_text(timeout=5_000)
+        main_blocks = await asyncio.wait_for(
+            short_text_blocks(page, user_content=ALL_USER_CONTENT_SELECTORS),
+            timeout=5.0,
+        )
     except Exception:
-        text = ""
-    normalized_main = " ".join(text.split())
+        main_blocks = []
+    normalized_main = " ".join(main_blocks)
     if normalized_main:
         text_parts.append(normalized_main)
 
@@ -96,7 +108,11 @@ async def visible_page_state(page: Page) -> tuple[str, dict[str, bool]]:
         if normalized_frame and normalized_frame not in text_parts:
             text_parts.append(normalized_frame)
 
-    normalized = " ".join(text_parts)
+    return " ".join(text_parts)
+
+
+async def visible_page_state(page: Page) -> tuple[str, dict[str, bool]]:
+    normalized = await visible_blocking_text(page)
     page_url = str(getattr(page, "url", "") or "")
     hostname = (urlparse(page_url).hostname or "").lower()
     is_xhs_page = hostname == "xiaohongshu.com" or hostname.endswith(".xiaohongshu.com")

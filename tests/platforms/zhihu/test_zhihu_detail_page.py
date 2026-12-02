@@ -18,6 +18,7 @@ from trippostcollect.platforms.zhihu.page_scripts import STATE_SCRIPTS
 from trippostcollect.platforms.zhihu.search_capture import ZhihuPageCapture
 from trippostcollect.records.formal import row_for_record, validate_formal_record
 from trippostcollect.runtime.page_capture import PageCaptureChannel
+from trippostcollect.runtime.visible_text import SHORT_TEXT_BLOCKS_MARKER
 
 
 def _state(content_id: str, *, kind: str = "answer", content: str = "<p>详情正文</p>",
@@ -138,6 +139,8 @@ class Page:
         self.author_block = ""
         self.author_state = ""
         self.markers = {}
+        # 短文本块快照（runtime.visible_text 脚本的返回值）。
+        self.text_blocks = []
         self.clicks = []
         self.initial_text = ""
         self.closed = False
@@ -157,6 +160,18 @@ class Page:
         return Locator(self, selector)
 
     async def evaluate(self, script, arg=None):
+        if SHORT_TEXT_BLOCKS_MARKER in script:
+            assert ".ContentItem" in arg["userContent"]
+            assert ".ContentItem-title" in arg["userContent"]
+            if self.text_blocks:
+                return list(self.text_blocks)
+            # 旧夹具用 text= 定位器表示页面上的短提示。新判定读短文本块，这里把仍可见的
+            # text= 短语当成用户内容之外的短块，专用容器（.signFlowModal）仍走 locator。
+            return [
+                {"text": str(key)[5:], "user_content": False}
+                for key, visible in self.markers.items()
+                if visible and str(key).startswith("text=")
+            ]
         if "js-initialData" in script:
             return self.initial_text
         if "innerWidth" in script:
@@ -244,7 +259,10 @@ class Context:
             detail.url = "https://www.zhihu.com/signin"
         elif self.page.block == "verify":
             detail.url = "https://www.zhihu.com/question/10/answer/" + card["id"]
-            detail.markers = {"text=安全验证": True}
+            detail.text_blocks = [{"text": "请完成安全验证", "user_content": False}]
+        elif self.page.block == "login-text":
+            detail.url = "https://www.zhihu.com/question/10/answer/" + card["id"]
+            detail.text_blocks = [{"text": "密码登录", "user_content": False}]
         elif self.page.block == "closed":
             detail.closed = True
         else:
@@ -649,7 +667,12 @@ async def test_card_miss_retries_then_skips_without_stopping_the_run(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("block", "code"),
-    [("login", "login_required"), ("verify", "captcha_detected"), ("closed", "browser_target_closed")],
+    [
+        ("login", "login_required"),
+        ("verify", "captcha_detected"),
+        ("login-text", "login_required"),
+        ("closed", "browser_target_closed"),
+    ],
 )
 async def test_login_verify_or_closed_page_stops_without_seen(monkeypatch, tmp_path, block, code):
     crawler, page, root = prepare(monkeypatch, tmp_path, block=block)
@@ -673,6 +696,48 @@ async def test_login_verify_or_closed_page_stops_without_seen(monkeypatch, tmp_p
     assert stopped["details"]["stop_reason"] == "runtime_failed"
     assert stopped["details"]["stop_detail"] == code
     assert "101" not in stopped["details"]["candidate_identities"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        # 搜索结果标题里出现验证字样。
+        [{"text": "青岛景区人机验证怎么过？", "user_content": True}],
+        # 回答正文里单独一行，短语表不含「验证码」，也不在标题选择器里。
+        [{"text": "需要验证码", "user_content": False}],
+        # 回答正文短段落含真正的验证短语，但落在 .ContentItem 内。
+        [{"text": "请完成验证", "user_content": True}],
+        [{"text": "密码登录", "user_content": True}],
+        # 回答正文的长段落。
+        [{
+            "text": "去崂山买票时页面要求安全验证，拖动滑块后才能付款，建议提前在官方小程序上实名预约，现场排队很久。",
+            "user_content": False,
+        }],
+    ],
+)
+async def test_answer_text_mentioning_verification_is_not_blocking(monkeypatch, tmp_path, blocks):
+    # #253：正文或标题里的“安全验证”“拖动滑块”“密码登录”不判阻断，照常读详情。
+    crawler, page, _root = prepare(monkeypatch, tmp_path)
+    page.cards = [{
+        "id": "101",
+        "type": "answer",
+        "href": "https://www.zhihu.com/question/10/answer/101",
+    }]
+    page.text_blocks = list(blocks)
+    original_spawn = page.context.spawn
+
+    def spawn(card):
+        original_spawn(card)
+        page.context.pages[-1].text_blocks = list(blocks)
+
+    page.context.spawn = spawn
+    content = ZhihuContent(content_id="101", question_id="10", content_type="answer")
+
+    result = await crawler.enrich_search_content_detail(content)
+
+    assert page.clicks == ["101"]
+    assert result.content_detail_source == "answer_detail"
 
 
 def test_capture_channel_registers_initial_data_script():

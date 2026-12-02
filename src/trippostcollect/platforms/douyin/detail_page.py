@@ -19,12 +19,13 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from trippostcollect.platforms.douyin.models import DataFetchError
-from trippostcollect.platforms.douyin.page_scripts import corner_close_handle, read_dom
+from trippostcollect.platforms.douyin.page_scripts import corner_close_handle
 from trippostcollect.platforms.douyin.parser import _profile_verification, douyin_profile_url
 from trippostcollect.platforms.douyin.search_page import (
     DOUYIN_AWEME_POST_RULE,
     DOUYIN_USER_PROFILE_RULE,
     blocking_code,
+    read_visible_risk,
 )
 from trippostcollect.runtime.human_pointer import ElementNotInView, pointer_for
 from trippostcollect.runtime.page_capture import CapturedResponse
@@ -975,7 +976,7 @@ class DouyinDetailPages:
 
     async def _raise_if_blocking(self, page: Any, aweme_id: str) -> None:
         try:
-            code = blocking_code(await read_dom(page, "douyin.visible_risk"))
+            code = blocking_code(await read_visible_risk(page))
         except (PlaywrightError, PlaywrightTimeoutError) as exc:
             if _closed_error(exc) or _page_closed(page):
                 raise self._runtime(aweme_id, BROWSER_TARGET_CLOSED) from exc

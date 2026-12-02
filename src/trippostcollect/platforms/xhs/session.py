@@ -56,6 +56,7 @@ from trippostcollect.platforms.xhs.errors import (
 from trippostcollect.platforms.xhs.login import XiaoHongShuLogin
 from trippostcollect.platforms.xhs.manual_wait import XHSManualWaitBudget
 from trippostcollect.platforms.xhs.page_scripts import STATE_SCRIPTS, dom_focus_state
+from trippostcollect.runtime.behavior import visible_blocking_text
 from trippostcollect.runtime.page_capture import CapturedResponse, PageCaptureChannel, route_of
 from trippostcollect.runtime.visit_ledger import VisitLedger, content_visits_path
 
@@ -469,8 +470,9 @@ class XhsSessionMixin:
         try:
             visible_text, visible_markers = await inspect_visible_page_state(page)
         except Exception:
+            # 与 visible_page_state 同一口径：主文档只认用户内容之外的短文本块（#253）。
             try:
-                visible_text = await page.locator("body").inner_text(timeout=2_000)
+                visible_text = await visible_blocking_text(page)
             except Exception:
                 visible_text = ""
             visible_text = " ".join(str(visible_text).split())[:2_000]
