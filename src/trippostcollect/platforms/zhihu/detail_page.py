@@ -69,7 +69,7 @@ DETAIL_TAB_NOT_OPENED = "detail_tab_not_opened"
 DETAIL_ENTITY_MISSING = "detail_entity_missing"
 DETAIL_CONTENT_MISSING = "detail_content_missing"
 BROWSER_TARGET_CLOSED = "browser_target_closed"
-# 没有 /people/{token} 或 /org/{token} 作者主页链接，或新标签没打开。候选级失败，有限重试后进入已处理记忆。
+# token 合法，但详情 DOM 上没有作者主页链接、滚不到或点不开。可能是瞬时问题，有限重试。
 # 子页（/org/{token}/answers、/people/{token}/followers 等）不算作者主页。
 AUTHOR_LINK_MISSING = "author_link_missing"
 # 作者页页面状态里没有该 url_token 的用户。同样是候选级失败。
@@ -83,6 +83,9 @@ REPEAT_AUTHOR_TAB_HOLD_SECONDS = (2.0, 3.0)
 _AUTHOR_HOME_RE = re.compile(r"^/(people|org)/([^/?#]+)$")
 _AUTHOR_HOME_KINDS = ("people", "org")
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._-]+$")
+# 解析器把 id 收成 author_platform_id。整数 0 在解析时被当成缺失，到不了这里。
+_ANONYMOUS_PLATFORM_IDS = frozenset({"0", "anonymous"})
+_ANONYMOUS_NICKNAME = "匿名用户"
 
 # 侦察里能点开的标题链接，收窄到本条候选的 id。answer_heading、zhuanlan_anchor 在前。
 ANSWER_TITLE_SELECTORS = (
@@ -181,6 +184,27 @@ def classify_admit_landing(
             return "", constant.ADMIT_ID_MISMATCH
         return question_id, ""
     return "", constant.ADMIT_REDIRECT_UNEXPECTED
+
+
+def author_state_is_anonymous(content: ZhihuContent) -> bool:
+    """详情页状态里的作者已经不能打开主页。
+
+    仓库没有匿名用户 fixture。解析器能留下的是 ``creator_url_token``（``url_token`` /
+    ``urlToken``）、``author_platform_id``（``id``）和 ``user_nickname``（``name``）。
+    常见匿名形状是 token 为空、``id`` 为 ``"0"`` 或 ``"anonymous"``、``name`` 为「匿名用户」。
+    整数 ``id=0`` 会被 ``_extract_content_or_comment_author`` 当成缺失，平台 ID 和昵称都空，
+    只剩空 token。空 token 无法点开作者页，视为确定性失败。非空但不合法、且 id/昵称也不是
+    上述形状的，返回 False，调用方仍按可重试的链接缺失处理。
+    """
+
+    token = str(content.creator_url_token or "").strip()
+    if token and _SAFE_TOKEN.fullmatch(token):
+        return False
+    if not token:
+        return True
+    platform_id = str(content.author_platform_id or "").strip()
+    nickname = str(content.user_nickname or "").strip()
+    return platform_id in _ANONYMOUS_PLATFORM_IDS or nickname == _ANONYMOUS_NICKNAME
 
 
 def blocking_code_for_url(url: str) -> str | None:
@@ -472,8 +496,11 @@ class ZhihuDetailPages:
     async def _visit_author(self, detail_page: Any, content: ZhihuContent, detail_visit_id: str) -> str:
         """在详情标签停留结束、关闭前点击作者名，读作者页状态，停留后关闭作者标签。"""
 
-        token = str(content.creator_url_token or "")
+        token = str(content.creator_url_token or "").strip()
         if not _SAFE_TOKEN.fullmatch(token):
+            # 详情状态已经读完。空 token / 匿名形状重开详情也不会出现可点的作者链接。
+            if author_state_is_anonymous(content):
+                raise self._candidate(content, constant.AUTHOR_ANONYMOUS)
             raise self._candidate(content, AUTHOR_LINK_MISSING)
         link = await self._find_author_link(detail_page, content, token)
         if link is None:

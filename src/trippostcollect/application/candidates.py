@@ -123,6 +123,7 @@ class AdaptiveAccumulator:
         source_offset: int | None = None,
         source_cursor: int | str | None = None,
         discovery_phase: str = "frontier",
+        evidence: dict[str, Any] | None = None,
     ) -> bool:
         """Record a failed candidate as processed and continue past it."""
 
@@ -145,6 +146,8 @@ class AdaptiveAccumulator:
             if retryable is None
             else bool(retryable)
         )
+        if evidence is not None:
+            failure["evidence"] = dict(evidence)
         self.skipped_candidate_failures.append(failure)
         if identity and failure["retryable"] and not self.persist_retryable_skips:
             self.run_only_skipped_identities.add(identity)

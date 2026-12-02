@@ -482,10 +482,15 @@ class ZhihuCrawler:
         await capture.aclose()
 
     def _remember_repair_outcome(self, post_id: str, exc: ZhihuDetailFetchError) -> None:
-        """记下修复目标不可得（准入落点 #209，404 页或首页 #254）。不写 seen、排除表或 checkpoint。"""
+        """记下修复目标的终态细码。不写 seen、排除表或 checkpoint。
+
+        不可得（准入落点 #209，404 页或首页 #254）与作者字段不可满足（匿名 #256）都不可重试。
+        只有不可得码会进入 content_unavailable_targets；匿名作者仍是候选失败。
+        """
 
         identity = str(post_id or "").strip()
-        if not identity or "://" in identity or exc.code not in constant.ZHIHU_UNAVAILABLE_CODES:
+        recorded = constant.ZHIHU_UNAVAILABLE_CODES | constant.AUTHOR_FIELD_UNSATISFIED_CODES
+        if not identity or "://" in identity or exc.code not in recorded:
             return
         item = {
             "platform_post_id": identity,
@@ -553,6 +558,9 @@ class ZhihuCrawler:
                 if exc.code in constant.ZHIHU_UNAVAILABLE_CODES:
                     self._remember_repair_outcome(content_id, exc)
                     return None
+                if exc.code in constant.AUTHOR_FIELD_UNSATISFIED_CODES:
+                    # 记细码与不可重试，但不算不可得，调用方仍拿到未观察的占位。
+                    self._remember_repair_outcome(content_id, exc)
                 if exc.runtime_blocking:
                     raise PlatformRuntimeError(str(exc), code=exc.code) from exc
                 status = (
