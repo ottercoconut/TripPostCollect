@@ -28,7 +28,7 @@ from trippostcollect.platforms.douyin.search_page import (
     read_visible_risk,
 )
 from trippostcollect.runtime.human_pointer import ElementNotInView, pointer_for
-from trippostcollect.runtime.page_capture import CapturedResponse
+from trippostcollect.runtime.page_capture import CaptureFailure, CapturedResponse
 
 
 logger = logging.getLogger("TripPostCollect")
@@ -82,6 +82,9 @@ _LANDING_ID_RE = re.compile(r"[0-9a-fA-F]{16,}|\d{5,}|[A-Za-z0-9_-]{20,}")
 AUTHOR_TAB_NOT_OPENED = "author_tab_not_opened"
 AUTHOR_URL_MISMATCH = "author_url_mismatch"
 AUTHOR_PROFILE_MISSING = "author_profile_missing"
+# 本次点击后的资料请求失败。CaptureFailure 没有请求地址和响应体，无法判断是哪位作者，
+# 只认点击后第一条。可重试性与 author_profile_missing 相同：发现链重开详情，不写入不可得表。
+AUTHOR_PROFILE_REQUEST_FAILED = "author_profile_request_failed"
 BROWSER_TARGET_CLOSED = "browser_target_closed"
 LOGIN_REQUIRED = "login_required"
 RATE_LIMITED = "rate_limited"
@@ -284,6 +287,38 @@ def profile_business_error_for_author(
     if status is None or status == 0:
         return False
     return profile_targets_author(captured, sec_uid=sec_uid, uid=uid) is not False
+
+
+def profile_wait_predicate(item: Any, *, sec_uid: str, uid: str, match_uid: bool) -> bool:
+    """资料等待要认领的截获。
+
+    ``CaptureFailure`` 只有规则、序号和失败文本，没有请求地址，也没有响应里的作者。
+    查询键来自页面地址而不是资料请求。看不出是哪位作者，因此与无法判断归属的响应一样，
+    认点击之后按到达序号的第一条。``after_seq`` 已排除点击前的截获。
+    """
+
+    if isinstance(item, CaptureFailure):
+        return True
+    if not isinstance(item, CapturedResponse):
+        return False
+    if captured_runtime_code(item):
+        return True
+    if match_uid:
+        matched = profile_matches(item.json, sec_uid=sec_uid, uid=uid)
+    else:
+        matched = profile_sec_uid_matches(item.json, sec_uid)
+    if matched:
+        return True
+    return profile_business_error_for_author(item, sec_uid=sec_uid, uid=uid)
+
+
+def post_list_business_miss(payload: Any, aweme_id: str) -> bool:
+    """作品列表业务码非 0，且列表里没有目标。运行级响应由调用方先认走。"""
+
+    status = profile_business_status(payload)
+    if status is None or status == 0:
+        return False
+    return aweme_in_post_list(payload, aweme_id) is None
 
 
 def profile_matches(payload: Any, *, sec_uid: str, uid: str) -> bool:
@@ -788,41 +823,66 @@ class DouyinDetailPages:
         return None
 
     async def _take_profile(self, aweme_id: str, sec_uid: str, uid: str, after_seq: int) -> CapturedResponse:
-        def predicate(item: Any) -> bool:
-            if not isinstance(item, CapturedResponse):
-                return False
-            # 与补缺链一致：verify_check 和 401/403/429 都是运行级，不能等成候选失败。
-            if captured_runtime_code(item):
-                return True
-            if profile_matches(item.json, sec_uid=sec_uid, uid=uid):
-                return True
-            return profile_business_error_for_author(item, sec_uid=sec_uid, uid=uid)
-
         captured = await self.channel.wait_for(
             DOUYIN_USER_PROFILE_RULE.name,
             after_seq=after_seq,
-            predicate=predicate,
+            predicate=lambda item: profile_wait_predicate(
+                item, sec_uid=sec_uid, uid=uid, match_uid=True,
+            ),
             timeout=AUTHOR_RESPONSE_TIMEOUT_SECONDS,
         )
+        return self._finish_profile(aweme_id, captured, sec_uid=sec_uid, uid=uid, match_uid=True)
+
+    def _finish_profile(
+        self,
+        aweme_id: str,
+        captured: Any,
+        *,
+        sec_uid: str,
+        uid: str,
+        match_uid: bool,
+    ) -> CapturedResponse:
+        """发现链要 sec_uid 与 uid 一起对上；补缺链开作者页前只知道 sec_uid。"""
+
+        if isinstance(captured, CaptureFailure):
+            raise self._candidate(aweme_id, AUTHOR_PROFILE_REQUEST_FAILED)
         if not isinstance(captured, CapturedResponse):
             raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
+        # verify_check 和 401/403/429 都是运行级，不能等成候选失败。发现链与补缺链一致。
         code = captured_runtime_code(captured)
         if code:
             raise self._runtime(aweme_id, code)
-        if profile_business_error_for_author(captured, sec_uid=sec_uid, uid=uid):
-            self._author_profile_error_streak += 1
-            if self._author_profile_error_streak >= AUTHOR_PROFILE_ERROR_RUNTIME_STREAK:
-                raise self._runtime(aweme_id, AUTHOR_PROFILE_ERROR_REPEATED)
-            raise self._candidate(
-                aweme_id,
-                AUTHOR_PROFILE_ERROR,
-                retryable=False,
-                evidence=profile_error_evidence(captured.json),
-            )
-        if not profile_matches(captured.json, sec_uid=sec_uid, uid=uid):
+        self._raise_profile_business_error(aweme_id, captured, sec_uid=sec_uid, uid=uid)
+        if match_uid:
+            matched = profile_matches(captured.json, sec_uid=sec_uid, uid=uid)
+        else:
+            matched = profile_sec_uid_matches(captured.json, sec_uid)
+        if not matched:
             raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
         self._author_profile_error_streak = 0
         return captured
+
+    def _raise_profile_business_error(
+        self,
+        aweme_id: str,
+        captured: CapturedResponse,
+        *,
+        sec_uid: str,
+        uid: str,
+    ) -> None:
+        """目标作者（或无法判断归属）的非 0 业务码。连续 3 次、中间没有成功资料则停轮。"""
+
+        if not profile_business_error_for_author(captured, sec_uid=sec_uid, uid=uid):
+            return
+        self._author_profile_error_streak += 1
+        if self._author_profile_error_streak >= AUTHOR_PROFILE_ERROR_RUNTIME_STREAK:
+            raise self._runtime(aweme_id, AUTHOR_PROFILE_ERROR_REPEATED)
+        raise self._candidate(
+            aweme_id,
+            AUTHOR_PROFILE_ERROR,
+            retryable=False,
+            evidence=profile_error_evidence(captured.json),
+        )
 
     async def _close_until_gone(self, aweme_id: str) -> None:
         for _attempt in range(CLOSE_ATTEMPTS):
@@ -1224,7 +1284,10 @@ class DouyinDetailPages:
                 return False
             if captured_runtime_code(item):
                 return True
-            return aweme_in_post_list(item.json, aweme_id) is not None
+            if aweme_in_post_list(item.json, aweme_id) is not None:
+                return True
+            # 业务码非 0、列表里没有目标、又不是运行级：立即判定，结果码仍由调用方保持不变。
+            return post_list_business_miss(item.json, aweme_id)
 
         captured = await self.channel.wait_for(
             DOUYIN_AWEME_POST_RULE.name,
@@ -1237,27 +1300,16 @@ class DouyinDetailPages:
         return captured
 
     async def _take_profile_by_sec_uid(self, aweme_id: str, sec_uid: str, after_seq: int) -> CapturedResponse:
-        def predicate(item: Any) -> bool:
-            if not isinstance(item, CapturedResponse):
-                return False
-            if captured_runtime_code(item):
-                return True
-            return profile_sec_uid_matches(item.json, sec_uid)
-
+        # 补缺链的目标身份是作品作者的 sec_uid。uid 要等资料成功才知道，不能拿来排除。
         captured = await self.channel.wait_for(
             DOUYIN_USER_PROFILE_RULE.name,
             after_seq=after_seq,
-            predicate=predicate,
+            predicate=lambda item: profile_wait_predicate(
+                item, sec_uid=sec_uid, uid="", match_uid=False,
+            ),
             timeout=AUTHOR_RESPONSE_TIMEOUT_SECONDS,
         )
-        if not isinstance(captured, CapturedResponse):
-            raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
-        code = captured_runtime_code(captured)
-        if code:
-            raise self._runtime(aweme_id, code)
-        if not profile_sec_uid_matches(captured.json, sec_uid):
-            raise self._candidate(aweme_id, AUTHOR_PROFILE_MISSING)
-        return captured
+        return self._finish_profile(aweme_id, captured, sec_uid=sec_uid, uid="", match_uid=False)
 
     def _fill_unavailable(self, aweme_id: str, code: str, *, landing: str = "") -> DouyinFillObservation:
         return DouyinFillObservation(

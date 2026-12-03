@@ -7,6 +7,7 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
@@ -475,6 +476,7 @@ class Page:
         self.good_reads = 0
         self.author_sec = SEC
         self.profiles: list[tuple[int, dict[str, Any]]] = []
+        self.profile_failures: list[str] = []
         self.block_tab = False
         self.clicks: list[str] = []
         self.closed = False
@@ -565,6 +567,17 @@ class Page:
         for callback in list(self.listeners.get("response", [])):
             callback(response)
 
+    def emit_failed(self, url: str, failure: str = "net::ERR_FAILED") -> None:
+        request = SimpleNamespace(
+            method="GET",
+            resource_type="fetch",
+            url=url,
+            frame=SimpleNamespace(page=self),
+            failure=failure,
+        )
+        for callback in list(self.listeners.get("requestfailed", [])):
+            callback(request)
+
 
 class Response:
     def __init__(
@@ -646,6 +659,8 @@ class Context:
         self.pages.append(author)
         if self._on_page is not None:
             self._on_page(author)
+        for url in self.page.profile_failures:
+            author.emit_failed(url)
         for item in self.page.profiles:
             status, payload, *rest = item
             author.emit(Response(author, payload, status=status, url=rest[0] if rest else None))

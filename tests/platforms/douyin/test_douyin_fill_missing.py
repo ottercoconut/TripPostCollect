@@ -114,13 +114,17 @@ class Mouse:
     async def up(self) -> None:
         self.page.clicks += 1
         context = self.page.context
-        if context is None or context.pending is None or not self.page.profiles:
+        if context is None or context.pending is None:
+            return
+        if not self.page.profiles and not self.page.profile_failures:
             return
         author = Page(self.page.author_url)
         author.context = context
         context.pages.append(author)
         if context.on_page is not None:
             context.on_page(author)
+        for url in self.page.profile_failures:
+            author.emit_failed(url)
         for status, payload, url in self.page.profiles:
             author.emit(Response(author, payload, status=status, url=url))
         context.pending.page = author
@@ -246,7 +250,9 @@ class Page:
         self.text_blocks: list[dict] = []
         self.links: list[dict] = []
         self.profiles: list[tuple[int, dict, str]] = []
+        self.profile_failures: list[str] = []
         self.post_payload: dict | None = None
+        self.post_payloads: list[dict] | None = None
         self.post_status = 200
         self.redirect_to = ""
         self.author_url = f"https://www.douyin.com/user/{SEC}?from_tab_name=main"
@@ -285,10 +291,15 @@ class Page:
     async def goto(self, url: str, **_kwargs: object) -> None:
         self.gotos.append(url)
         self.url = self.redirect_to or url
-        if self.post_payload is not None and not self.redirect_to:
+        if self.redirect_to:
+            return None
+        payloads = self.post_payloads
+        if payloads is None and self.post_payload is not None:
+            payloads = [self.post_payload]
+        for payload in payloads or []:
             self.emit(Response(
                 self,
-                self.post_payload,
+                payload,
                 status=self.post_status,
                 url="https://www.douyin.com/aweme/v1/web/aweme/post/",
             ))
@@ -297,6 +308,17 @@ class Page:
     def emit(self, response: Response) -> None:
         for callback in list(self.listeners.get("response", [])):
             callback(response)
+
+    def emit_failed(self, url: str, failure: str = "net::ERR_FAILED") -> None:
+        request = SimpleNamespace(
+            method="GET",
+            resource_type="fetch",
+            url=url,
+            frame=SimpleNamespace(page=self),
+            failure=failure,
+        )
+        for callback in list(self.listeners.get("requestfailed", [])):
+            callback(request)
 
 
 def _aweme(aweme_id: str, sec_uid: str = SEC) -> dict:

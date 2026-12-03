@@ -1368,4 +1368,8 @@ PAGINATION_EVENT_FIELDS = (
     "skipped_reason_counts",
     # #217：时间窗 job 的原始起止、规范化起止与 timescope。默认模式的事件没有这个键。
     "time_window",
+    # #219：微博停止事件的分页审计。只在事件带该键时选取，其他平台的投影不变。
+    "source_page_info",
+    "source_max_page",
+    "page_cap_reached",
 )

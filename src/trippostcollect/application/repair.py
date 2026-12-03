@@ -533,6 +533,9 @@ def _public_fill_observation(item: Any) -> dict[str, Any] | None:
             if str(field) in FILL_MISSING_FIELDS
         ],
     }
+    profile_evidence = _profile_status_evidence(item.get("evidence"))
+    if profile_evidence is not None:
+        public["evidence"] = profile_evidence
     verified = item.get("author_verified")
     if isinstance(verified, int) and not isinstance(verified, bool):
         public["author_verified"] = verified
@@ -566,15 +569,16 @@ def write_douyin_fill_observations(observations: list[dict[str, Any]]) -> None:
             continue
         cleaned.append(public)
         if public["kind"] in {"unavailable", "candidate_failed"} and public["error_code"]:
-            outcomes.append(
-                {
-                    "platform_post_id": public["platform_post_id"],
-                    "error_code": public["error_code"],
-                    "evidence_source": "douyin_fill",
-                    "attempts": 1,
-                    "retryable": False,
-                }
-            )
+            outcome = {
+                "platform_post_id": public["platform_post_id"],
+                "error_code": public["error_code"],
+                "evidence_source": "douyin_fill",
+                "attempts": 1,
+                "retryable": False,
+            }
+            if "evidence" in public:
+                outcome["evidence"] = public["evidence"]
+            outcomes.append(outcome)
     observations_path = os.environ.get("TRIPPOSTCOLLECT_DOUYIN_FILL_OBSERVATIONS", "").strip()
     if observations_path:
         _write_sanitized_json(observations_path, {"observations": cleaned})
@@ -687,11 +691,39 @@ def xhs_repair_pagination_evidence(
 
 
 _PAGE_KINDS = frozenset({"detail", "login", "error_page", "search", "other", "closed"})
+_WEIBO_EVIDENCE_KEYS = (
+    "navigation_status",
+    "final_page_kind",
+    "show_responses_unmatched",
+    "show_request_failures",
+    "show_response_pending",
+    "waited_seconds",
+)
+
+
+def _profile_status_evidence(raw: Any) -> dict[str, Any] | None:
+    """抖音资料业务错误证据。只留状态码和「有没有 status_msg」，丢掉地址、uid 和正文。
+
+    微博详情证据不带 ``status_msg_present``。带了微博登记键的记录仍走原来的清洗。
+    """
+
+    if not isinstance(raw, dict) or any(key in raw for key in _WEIBO_EVIDENCE_KEYS):
+        return None
+    if "status_code" not in raw or "status_msg_present" not in raw:
+        return None
+    status = raw.get("status_code")
+    present = raw.get("status_msg_present")
+    if isinstance(status, bool) or not isinstance(status, int) or not isinstance(present, bool):
+        return None
+    return {"status_code": status, "status_msg_present": present}
 
 
 def _clean_evidence(raw: Any) -> dict[str, Any] | None:
     """只保留详情证据的登记键。地址、正文和其他字段丢掉。"""
 
+    profile = _profile_status_evidence(raw)
+    if profile is not None:
+        return profile
     if not isinstance(raw, dict):
         return None
     unmatched: list[dict[str, Any]] = []

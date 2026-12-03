@@ -192,13 +192,15 @@ class DouYinCrawler:
                 except DouyinDetailFetchError as exc:
                     if exc.runtime_blocking:
                         raise PlatformRuntimeError(f"douyin {exc.code}", code=exc.code) from exc
-                    observations.append(
-                        DouyinFillObservation(
-                            platform_post_id=post_id,
-                            kind="candidate_failed",
-                            error_code=exc.code,
-                        ).as_dict()
-                    )
+                    observation = DouyinFillObservation(
+                        platform_post_id=post_id,
+                        kind="candidate_failed",
+                        error_code=exc.code,
+                    ).as_dict()
+                    evidence = public_author_error_evidence(exc.code, exc.evidence)
+                    if evidence:
+                        observation["evidence"] = evidence
+                    observations.append(observation)
                     continue
                 observations.append(observed.as_dict())
         finally:

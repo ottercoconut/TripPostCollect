@@ -50,7 +50,7 @@ def test_dependency_direction():
             "ImageDownloadBatchError", "download_images_bounded",
         },
         "trippostcollect.runtime.page_capture": {
-            "CaptureRule", "PageCaptureChannel", "CapturedResponse",
+            "CaptureFailure", "CaptureRule", "PageCaptureChannel", "CapturedResponse",
         },
         "trippostcollect.runtime.visit_ledger": {"VisitLedger", "content_visits_path"},
         "trippostcollect.runtime.human_pointer": {"ElementNotInView", "pointer_for"},

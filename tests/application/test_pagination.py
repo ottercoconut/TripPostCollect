@@ -23,6 +23,95 @@ def write_state(path: Path, events: list[dict]) -> None:
     path.write_text(json.dumps({"events": events}), encoding="utf-8")
 
 
+def test_weibo_page_audit_is_projected_only_when_the_event_has_the_keys(tmp_path: Path) -> None:
+    """#219：微博停止事件与批次投影带分页审计；其他平台事件不带这些键时投影不变。"""
+
+    weibo_path = tmp_path / "weibo.json"
+    douyin_path = tmp_path / "douyin.json"
+    write_state(
+        weibo_path,
+        [
+            {
+                "type": "adaptive_batch_completed",
+                "details": {
+                    "platform": "weibo",
+                    "batch_no": 1,
+                    "source_page": 2,
+                    "source_page_info": "共50页/500条",
+                    "source_max_page": 50,
+                    "page_cap_reached": True,
+                },
+            },
+            {
+                "type": "adaptive_search_stopped",
+                "details": {
+                    "platform": "weibo",
+                    "stop_reason": "source_exhausted",
+                    "stop_detail": "next_disabled",
+                    "source_page": 2,
+                    "source_page_info": "",
+                    "source_max_page": 2,
+                    "page_cap_reached": False,
+                    "secret_url": "https://weibo.com/should-not-project",
+                },
+            },
+        ],
+    )
+    write_state(
+        douyin_path,
+        [
+            {
+                "type": "adaptive_batch_completed",
+                "details": {
+                    "platform": "douyin",
+                    "batch_no": 1,
+                    "candidate_count": 3,
+                    "source_page": 1,
+                    "batch_complete": True,
+                },
+            },
+            {
+                "type": "adaptive_search_stopped",
+                "details": {
+                    "platform": "douyin",
+                    "stop_reason": "source_exhausted",
+                    "stop_detail": "has_more_false",
+                    "source_page": 1,
+                    "source_offset": 0,
+                    "candidate_count": 3,
+                },
+            },
+        ],
+    )
+
+    weibo = mediacrawler_crawl.load_pagination_evidence(weibo_path)
+    douyin = mediacrawler_crawl.load_pagination_evidence(douyin_path)
+
+    assert weibo["stop_event"]["source_page_info"] == ""
+    assert weibo["stop_event"]["source_max_page"] == 2
+    assert weibo["stop_event"]["page_cap_reached"] is False
+    assert weibo["stop_event"]["stop_detail"] == "next_disabled"
+    assert "secret_url" not in weibo["stop_event"]
+    assert weibo["batches"][0]["source_page_info"] == "共50页/500条"
+    assert weibo["batches"][0]["source_max_page"] == 50
+    assert weibo["batches"][0]["page_cap_reached"] is True
+    assert set(douyin["stop_event"]) == {
+        "platform",
+        "stop_reason",
+        "stop_detail",
+        "source_page",
+        "source_offset",
+        "candidate_count",
+    }
+    assert set(douyin["batches"][0]) == {
+        "platform",
+        "batch_no",
+        "candidate_count",
+        "source_page",
+        "batch_complete",
+    }
+
+
 def test_login_runtime_terminal_is_preserved_without_pagination(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
     terminal = {
