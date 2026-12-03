@@ -745,6 +745,9 @@ async def test_next_click_advances_and_disabled_last_page_sets_page_cap(monkeypa
     assert evidence["stopped"] is True
     assert evidence["stop_reason"] == "source_exhausted"
     assert evidence["stop_detail"] == "next_disabled"
+    assert evidence["stop_event"]["source_page_info"] == "共50页/500条"
+    assert evidence["stop_event"]["source_max_page"] == 50
+    assert evidence["stop_event"]["page_cap_reached"] is True
     assert ("pause", "search_page") in [
         (line.get("kind"), line.get("stage")) for line in ledger_lines(tmp_path)
     ]
@@ -767,6 +770,10 @@ async def test_single_page_and_no_results_exhaust_without_clicking(monkeypatch, 
     assert stopped[-1]["stop_detail"] == "single_page"
     assert stopped[-1]["page_cap_reached"] is False
     assert stopped[-1]["source_max_page"] is None
+    evidence = load_pagination_evidence(state_path)
+    assert evidence["stop_event"]["source_page_info"] == ""
+    assert evidence["stop_event"]["source_max_page"] is None
+    assert evidence["stop_event"]["page_cap_reached"] is False
 
 
 @pytest.mark.asyncio
