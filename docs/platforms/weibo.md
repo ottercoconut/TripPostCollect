@@ -67,6 +67,8 @@
   - `page_cap_reached`：是否停在平台 50 页上限，判定见下文。
 
   `single_page` 没有分页控件，`source_max_page` 为空，`page_cap_reached` 为 false。
+  这三项也在 `PAGINATION_EVENT_FIELDS` 里（#219），child `summary.json` 的停止事件与批次投影在事件带该键时
+  原样选取，空串与空值保留。
 - 其他情况一律写 `runtime_failed/search_page_invalid`，不推断为耗尽：
   - 第 2 页及以后没有分页控件或没有卡片；
   - 第 1 页没有卡片却没有无结果标记；

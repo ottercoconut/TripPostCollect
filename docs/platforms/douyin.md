@@ -254,13 +254,17 @@ checkpoint 仍写入本轮最后的 page、offset、search ID 与停止原因供
   候选级失败包括：
   - 找不到当前播放项的头像，或侧栏里没有作者链接（`author_link_missing`）；
   - 新标签没打开，或 URL 中的 `sec_uid` 与卡片不一致；
-  - 15 秒内截获不到匹配的资料响应（`author_profile_missing`）。
+  - 15 秒内截获不到匹配的资料响应（`author_profile_missing`）；
+  - 点击后资料请求本身失败（`author_profile_request_failed`，#267）。请求失败的截获没有请求地址和响应体，看不出
+    是哪位作者，因此只认点击后的第一条，立即判定，不再等满 15 秒；证据不带地址和失败文本。
 
   资料错误答复不重试（#256）：点击作者后截获的资料响应属于目标作者（先看响应 `user`，没有 `sec_uid` 时看请求参数
   `sec_user_id`，都看不出是谁时取点击后第一条），且业务 `status_code` 非 0、又不属于下面的运行级情形时，立即记
   `author_profile_error`，不等 15 秒、不重开；候选失败证据只有 `status_code` 与 `status_msg_present`。同一轮连续 3 个
   候选都是这种错误（中间没有成功资料）时，第 3 个按运行级 `author_profile_error_repeated` 停轮，防止限流或风控以
-  未知业务码出现时被逐条写进已处理记忆。补缺链的资料等待本批未改。
+  未知业务码出现时被逐条写进已处理记忆。补缺链同样处理（#267）：目标 `sec_uid` 的非 0 业务码立即记
+  `author_profile_error`，请求失败立即记 `author_profile_request_failed`，两者都进修复结果细码，不写入不可得表；连续
+  计数与发现链共用，成功资料清零，请求失败既不计入也不清零。
 
   以下是运行级阻断，不写 seen：
   - 资料响应为 401（`login_required`）；
@@ -331,7 +335,8 @@ checkpoint 仍写入本轮最后的 page、offset、search ID 与停止原因供
   `--fill-missing`。选择 `author_profile_url` 为空、`author_verified IS NULL` 或缺 `raw_sample_json.content_detail_status`
   的行，豁免表仍拒绝，`selection` 为 `fill_missing`。会话先照常做首页登录确认与搜索页行为阶段（不作取数来源），
   然后每个目标在主标签 `navigate` `https://www.douyin.com/note/{id}`，等待页面自身的 `aweme/post`（上限
-  `MODAL_WAIT_SECONDS`），只认 `aweme_id` 等于目标的对象，任意下标都可。等不到记 `fill_target_not_in_post_list`，
+  `MODAL_WAIT_SECONDS`），只认 `aweme_id` 等于目标的对象，任意下标都可。等不到记 `fill_target_not_in_post_list`；响应业务 `status_code`
+  非 0、列表里没有目标又不是运行级时，立即按同一码判定，不再等满（#267）。
   最终地址离开 `/note/{id}` 记 `fill_target_redirected`（日志只记落点形状）；两者都是不可得，不翻页、不滚动、不重试、
   不改开其他地址，写入 `unavailable_ids.json` 与数据库表 `content_unavailable_targets`（#258，以后自动排除），不计失败。缺作者字段时才点作者：只点 href 中 sec_uid 等于作品对象
   `author.sec_uid` 的可见链接，找不到记候选失败 `author_link_missing`，不构造 URL；`profile/other` 按 `user.sec_uid`
