@@ -181,7 +181,12 @@
   `post_favorites_count` 为 NULL。
 - 有 `page_info.object_type=video`、且没有 `pic_infos` 的视频微博按视频跳过：计为已处理候选，进入候选
   记忆，不写项目 JSONL。
-- 停止事件的 `skipped_reason_counts`（没有跳过时不写）按原因计数（#235）：`video`、`no_record`、`structural:<码>`、
+- 搜索卡片已标明纯视频时不点开详情（#227）：卡片不是转发（没有 `.card-comment`）、自身媒体区有 `.media-video-a`、
+  `.WB_video_h5`、`[node-type="fl_h5_video"]` 或 `video` 之一，且卡片内没有 `.media-piclist` / `[node-type="fl_pic_list"]`，
+  三条都满足才跳过；读不到或脚本异常一律照常点开。语义与详情页识别的视频相同（进入候选记忆、不算候选失败、
+  不写详情与作者访问），计数键为 `video_card`。依据：2026-12-02 只读侦察 98 张卡片，视频标记与已入库图文零重叠；
+  12-03 副本库实测一轮跳过 124 张、详情页才认出的视频 3 个、新图文全部照常入库。修复链不读搜索卡片，不受影响。
+- 停止事件的 `skipped_reason_counts`（没有跳过时不写）按原因计数（#235）：`video_card`、`video`、`no_record`、`structural:<码>`、
   `image:<码>`。视频和无记录不是候选失败，计数不改变有效数、候选记忆、重试与来源耗尽；后两类仍按候选失败处理。
 - 去重键为数字 mid（`idstr`）。`note_url` 写成 `https://weibo.com/{uid}/{mblogid}`；`mblogid` 另存，不作为 ID。
 - 本帖的 `statuses/show` 按两种方式认领：响应 `idstr`/`mid` 等于本帖 mid；或请求地址查询参数 `id` 等于本帖 mid

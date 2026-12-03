@@ -231,6 +231,12 @@ class WeiboCrawler:
                 accumulator.begin_batch()
                 processed_count = 0
                 for candidate in unknown:
+                    # #227：卡片已标明纯视频时不点开详情。语义与 opened.video 相同，原因键分开。
+                    if candidate.video_only:
+                        processed_count += 1
+                        self._count_skip(accumulator, "video_card")
+                        accumulator.consider(candidate.mid, valid=False)
+                        continue
                     try:
                         opened = await self.detail_pages.open_from_search(candidate)
                     except WeiboDetailFetchError as exc:
